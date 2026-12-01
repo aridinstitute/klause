@@ -1,5 +1,6 @@
 # Klause
 
+[![CI](https://github.com/aridinstitute/klause/actions/workflows/ci.yml/badge.svg)](https://github.com/aridinstitute/klause/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/klause.svg)](https://crates.io/crates/klause)
 [![Docs.rs](https://docs.rs/klause/badge.svg)](https://docs.rs/klause)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](#license)
@@ -11,8 +12,9 @@ Klause keeps text and stored annotations in memory; file and database I/O belong
 ## Definitions
 
 - **Document** — An ID, metadata, append-only UTF-8 text, and named annotation layers. Positions are document-local byte offsets into NFC-normalized text.
-- **Corpus** — Documents with unique IDs; queries run independently on the selected documents and can aggregate the results.
+- **Corpus** — Documents with unique IDs. Queries can search documents independently, aggregate results, or follow links between them.
 - **Span** — An annotation with an ID, attributes, and a target: text ranges (including points), another span, or a run between two spans.
+- **Link** — A relationship, stored in a named set, between groups of stored spans. It does not change their text ranges.
 - **Layer** — A named group of spans. A stored layer owns its spans; a source layer reads them live from application storage.
 - **Value** — A scalar: null, bool, integer, float, or string. An attribute key can hold multiple values.
 - **Selection** — A sorted set of text ranges that can be unioned, intersected, and subtracted.
@@ -107,14 +109,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Use `in_documents` to select IDs or `filter_documents` to select by metadata or
 layer availability. A required layer missing from a selected document is an
-error that names the document. Selection, passage, and span results retain their
-document IDs. Text matches, offsets, and span targets never cross document
-boundaries. Corpus-wide annotation layers, cross-document links, and built-in
-persistence are not implemented.
+error that names the document. Results retain their document IDs; text matches,
+offsets, and span targets never cross document boundaries.
 
-Run the [quickstart](examples/quickstart.rs) or [corpus example](examples/corpus.rs)
-with `cargo run --example quickstart` or `cargo run --example corpus`. See the
-[design](DESIGN.md) for semantics, or run `cargo doc --no-deps --open` for the API reference.
+Use `visit_selections`, `visit_passages`, or `visit_spans` when you don't want
+to retain all results. They call a fallible callback in document order and
+materialize results for at most one document at a time. Link traversal also
+holds the ranges reached by the current hop.
+
+### Linking spans
+
+Use a document-owned link set for local cross-references, even without a
+corpus. Use a corpus-owned link set and `CorpusSpanRef` for relationships such
+as word alignments between translations. A link can connect groups of spans in
+either direction, with optional IDs and attributes. Links reference stored span
+IDs, not offsets; deleting an endpoint retains the link for inspection through
+`missing_endpoints`.
+
+Use `links_from` and `links_to` for indexed lookup, or `follow_links` and
+`follow_links_back` in a query. Each hop replaces the current hits with the
+opposite endpoints' ranges. On a corpus query, filters before a hop select
+origins; filters after it restrict destinations.
+
+Run `cargo run --example links` for both [cross-references and translation
+alignment](examples/links.rs). See also the [quickstart](examples/quickstart.rs),
+[corpus example](examples/corpus.rs), and [design](DESIGN.md). Run
+`cargo doc --no-deps --open` for the API reference.
 
 ## Tests and benchmarks
 
@@ -128,9 +148,15 @@ cargo bench --bench bible_workload -- --overlay-rss
 
 The [benchmark notes](benches/README.md) cover the full synthetic Bible workload,
 including cold and warm queries, folded search, and resident memory. The
-[corpus benchmarks](benches/README.md#cross-document-corpus) measure queries
-across up to 66 synthetic documents.
+[corpus and link benchmarks](benches/README.md#links-and-corpus-result-visitors)
+measure queries, traversal, and result memory across documents.
 
+CI checks formatting and Clippy on Rust 1.88, runs tests on stable and 1.88 with
+and without default features, and smoke-tests every Criterion benchmark on pull
+requests and pushes to `main`. Smoke tests run the workloads without measuring
+them. For actual timings, run **Actions → Benchmarks → Run workflow** and
+download the Criterion data and log from the run. Timings from shared runners
+are not a merge or release gate.
 ### Real Bible fixture
 
 The 66-book [Berean Standard Bible USJ fixture](tests/fixtures/bsb_usj/) is used
@@ -152,6 +178,24 @@ The Berean Standard Bible text is [dedicated to the public domain](https://berea
 ## Minimum supported Rust version (MSRV)
 
 Klause requires Rust 1.88 or newer.
+
+## Releasing
+
+1. Bump the version in `Cargo.toml` and commit the updated `Cargo.lock` (run
+   `cargo check` after editing the manifest).
+2. Merge to `main`. Once CI passes, it checks crates.io for that exact version.
+   If it's new, CI publishes it and creates a GitHub Release with generated
+   notes and a `v<version>` tag pointing to the tested commit. Already-published
+   versions (including 0.1.0) are skipped. Let CI create the tag.
+
+**One-time setup:** In GitHub, create an environment named `crates-io` and set
+its deployment branch policy to allow only `main`. In
+[crates.io Trusted Publishing](https://crates.io/docs/trusted-publishing), add a
+GitHub publisher for `klause` with owner `aridinstitute`, repository
+`klause`, workflow filename `ci.yml`, and environment `crates-io`. No
+registry secret is needed. If crates.io publishing succeeds but GitHub Release
+creation fails, use **Re-run failed jobs** on that run to retry just the release
+step.
 
 ## Contributing
 

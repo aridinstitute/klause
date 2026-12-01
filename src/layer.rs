@@ -12,8 +12,8 @@ use crate::source::SpanSource;
 
 mod storage;
 
-pub(crate) use storage::IdRef;
-use storage::{AttributeColumns, Ids, Rows, SpanCache, Targets};
+use storage::{AttributeColumns, SpanCache, Targets};
+pub(crate) use storage::{IdRef, Ids, Rows};
 /// A named collection of spans, optionally populated by a read-only span source.
 #[derive(Clone)]
 pub struct Layer {

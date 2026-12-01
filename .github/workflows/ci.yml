@@ -1,0 +1,149 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# Supersede stale PR runs, but never interrupt an in-progress main release.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Format and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt,clippy
+      - run: cargo +1.88.0 fmt --all -- --check
+      # A list containing exactly one range is intentional in these tests.
+      - run: cargo +1.88.0 clippy --locked --all-targets --all-features -- -D warnings -A clippy::single_range_in_vec_init
+      - run: cargo +1.88.0 clippy --locked --lib --no-default-features -- -D warnings
+
+  test:
+    name: Tests (Rust ${{ matrix.rust }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        rust: [stable, '1.88.0']
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal
+        env:
+          RUST_VERSION: ${{ matrix.rust }}
+      - run: cargo +${{ matrix.rust }} test --locked
+      - run: cargo +${{ matrix.rust }} test --locked --no-default-features
+
+  bench:
+    name: Benchmark smoke tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo +stable bench --locked --benches -- --test
+
+  release-version:
+    name: Check for an unpublished version
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [lint, test, bench]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.registry.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check the crates.io sparse index
+        id: registry
+        run: |
+          version="$(cargo metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "klause") | .version')"
+          published="$(curl -fsS --retry 3 --max-time 30 https://index.crates.io/kl/au/klause |
+            jq -ers --arg version "$version" '
+              if length == 0 or any(.[]; .name != "klause" or (.vers | type) != "string")
+              then error("Unexpected crates.io index response")
+              else any(.[]; .vers == $version)
+              end | tostring
+            ')"
+          if [[ "$published" == true ]]; then
+            echo "klause $version is already on crates.io; skipping release."
+          else
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+          fi
+
+  publish:
+    name: Publish to crates.io
+    needs: release-version
+    if: needs.release-version.outputs.version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal
+      - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        id: auth
+      - run: cargo +stable publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    name: Create GitHub Release
+    needs: [release-version, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag the tested commit and generate release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.release-version.outputs.version }}
+        run: |
+          # If the tag already exists, gh ignores --target. Check where it points.
+          tag_shas="$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/$TAG" "refs/tags/$TAG^{}" | cut -f1)"
+          if [[ -n "$tag_shas" ]]; then
+            if ! grep -Fxq "$GITHUB_SHA" <<< "$tag_shas"; then
+              echo "::error::Existing tag $TAG does not point to $GITHUB_SHA."
+              exit 1
+            fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              exit 0
+            fi
+          fi
+
+          args=()
+          if [[ "$TAG" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "$TAG" --target "$GITHUB_SHA" --generate-notes "${args[@]}"
