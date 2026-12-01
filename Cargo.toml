@@ -74,6 +74,9 @@ name = "bsb_usj"
 [[test]]
 name = "partial"
 
+[[test]]
+name = "overlay"
+
 [[bench]]
 name = "bsb_usj"
 harness = false

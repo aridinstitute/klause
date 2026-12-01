@@ -150,9 +150,16 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn add_layer(&mut self, layer: impl Into<Layer>) -> Result<(), Error> {
-        let layer = layer.into();
+        let mut layer = layer.into();
         if self.layer(layer.id()).is_some() {
             return Err(Error::DuplicateLayer(layer.id().into()));
+        }
+        if layer.is_overlay() && !layer.pending_overlays.is_empty() {
+            let pending = core::mem::take(&mut layer.pending_overlays);
+            let applied = self.apply_overlay_batch(layer.id(), &layer, pending)?;
+            for (id, span) in applied {
+                layer.insert_span(id, span, None);
+            }
         }
         self.layers.push(Arc::new(layer));
         Ok(())
@@ -239,7 +246,7 @@ impl Document {
         let stored = self
             .layer(layer)
             .ok_or_else(|| Error::UnknownLayer(layer.into()))?;
-        if stored.is_read_only() {
+        if stored.is_read_only() || stored.is_overlay() {
             return Err(Error::ReadOnlyLayer(layer.into()));
         }
         let start = self.len();
@@ -272,6 +279,17 @@ impl Document {
         if self.layers[index].is_read_only() {
             return Err(Error::ReadOnlyLayer(layer.into()));
         }
+        if self.layers[index].is_overlay() {
+            let target_layer = Arc::clone(&self.layers[index]);
+            let mut applied = self.apply_overlay_batch(layer, &target_layer, vec![span])?;
+            let (id, span) = applied.pop().unwrap();
+            let reference = SpanRef::new(layer, id.clone());
+            Arc::make_mut(&mut self.layers[index]).insert_span(id, span, None);
+            return Ok(reference);
+        }
+        if span.replacement.is_some() {
+            return Err(Error::NotOverlayLayer(layer.into()));
+        }
         let parents = self.validate_target(span.target())?;
         let stored = &self.layers[index];
         let id = span
@@ -291,6 +309,27 @@ impl Document {
             }
         }
         Ok(reference)
+    }
+
+    /// Replaces a text range using an overlay layer and recalculates all span offsets in-memory.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::{Document, Layer};
+    /// # let mut doc = Document::new("doc").with_layer(Layer::overlay("edits"));
+    /// # doc.push("I love my dog so much!")?;
+    /// doc.replace_text("edits", 10..13, "kitten")?;
+    /// assert_eq!(doc.text(), "I love my kitten so much!");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn replace_text(
+        &mut self,
+        layer: &str,
+        range: Range<u32>,
+        replacement: impl Into<String>,
+    ) -> Result<SpanRef, Error> {
+        self.add_span(layer, Span::from(range).with_replacement(replacement))
     }
 
     /// Replaces the span identified by the reference.
@@ -1186,7 +1225,7 @@ impl Document {
             .iter()
             .position(|layer| layer.id() == reference.layer())
             .ok_or_else(|| Error::UnknownLayer(reference.layer().into()))?;
-        if self.layers[layer].is_read_only() {
+        if self.layers[layer].is_read_only() || self.layers[layer].is_overlay() {
             return Err(Error::ReadOnlyLayer(reference.layer().into()));
         }
         let slot = self.layers[layer]
@@ -1359,6 +1398,181 @@ impl Document {
         (visited, order)
     }
 
+    fn dependent_order_many(&self, roots: &[Location]) -> Vec<Location> {
+        let mut visited = BTreeSet::new();
+        let mut order = Vec::new();
+        let mut stack = Vec::new();
+        let mut children = Vec::new();
+        let root_set: BTreeSet<Location> = roots.iter().copied().collect();
+        for &root in roots {
+            stack.push((root, false));
+        }
+        while let Some((location @ (layer, slot), expanded)) = stack.pop() {
+            if expanded {
+                if !root_set.contains(&location) {
+                    order.push(location);
+                }
+            } else if visited.insert(location) {
+                stack.push((location, true));
+                self.extend_dependents(layer, slot, &mut children);
+                stack.extend(children.drain(..).map(|child| (child, false)));
+            }
+        }
+        order.reverse();
+        order
+    }
+
+    fn apply_overlay_batch(
+        &mut self,
+        layer_id: &str,
+        target_layer: &Layer,
+        pending: Vec<Span>,
+    ) -> Result<Vec<(SpanId, Span)>, Error> {
+        let mut next_id = target_layer.next_id;
+        let mut seen_ids = BTreeSet::new();
+        let mut edits = Vec::with_capacity(pending.len());
+        let mut net_delta: i64 = 0;
+
+        for (index, mut span) in pending.into_iter().enumerate() {
+            let Some(raw_replacement) = span.replacement.take() else {
+                return Err(Error::MissingReplacement);
+            };
+            let Target::Text(ref ranges) = span.target else {
+                return Err(Error::InvalidOverlayTarget);
+            };
+            if ranges.len() != 1 {
+                return Err(Error::InvalidOverlayTarget);
+            }
+            let range = ranges[0].clone();
+            self.validate_range(&range)?;
+
+            let id = match span.id.clone() {
+                Some(id) => {
+                    if let SpanId::Int(value) = id
+                        && let Some(current) = next_id
+                        && value >= current
+                    {
+                        next_id = value.checked_add(1);
+                    }
+                    id
+                }
+                None => {
+                    let assigned = next_id.expect("integer span IDs exhausted");
+                    next_id = assigned.checked_add(1);
+                    SpanId::Int(assigned)
+                }
+            };
+            let reference = SpanRef::new(layer_id, id.clone());
+            if target_layer.slot((&id).into()).is_some() || !seen_ids.insert(id.clone()) {
+                return Err(Error::DuplicateId(reference));
+            }
+
+            let replacement: String = raw_replacement.nfc().collect();
+            let old_len = (range.end - range.start) as i64;
+            let new_len = i64::try_from(replacement.len()).map_err(|_| Error::TooLong)?;
+            net_delta += new_len - old_len;
+            span.replacement = Some(replacement.clone());
+
+            edits.push(OverlayEdit {
+                orig_start: range.start,
+                orig_end: range.end,
+                replacement,
+                span,
+                id,
+                order: index,
+                new_range: 0..0,
+            });
+        }
+
+        let new_end = i64::from(self.end_offset()) + net_delta;
+        if new_end < i64::from(self.starting_offset) || new_end > i64::from(u32::MAX) {
+            return Err(Error::TooLong);
+        }
+        let new_text_len = (new_end - i64::from(self.starting_offset)) as usize;
+
+        edits.sort_by_key(|edit| (edit.orig_start, edit.orig_end, edit.order));
+        for pair in edits.windows(2) {
+            if pair[0].orig_end > pair[1].orig_start {
+                return Err(Error::OverlappingOverlay);
+            }
+        }
+
+        let mut new_text = String::with_capacity(new_text_len);
+        let mut cursor = self.starting_offset;
+        let mut cum_delta: i64 = 0;
+        for edit in &mut edits {
+            let prefix_start = (cursor - self.starting_offset) as usize;
+            let prefix_end = (edit.orig_start - self.starting_offset) as usize;
+            new_text.push_str(&self.text[prefix_start..prefix_end]);
+            let new_start = (i64::from(edit.orig_start) + cum_delta) as u32;
+            new_text.push_str(&edit.replacement);
+            let new_len = edit.replacement.len() as u32;
+            let old_len = edit.orig_end - edit.orig_start;
+            let new_end = new_start + new_len;
+            edit.new_range = new_start..new_end;
+            edit.span.target = Target::Text(vec![edit.new_range.clone()]);
+            cum_delta += i64::from(new_len) - i64::from(old_len);
+            cursor = edit.orig_end;
+        }
+        new_text.push_str(&self.text[(cursor - self.starting_offset) as usize..]);
+        self.text = Arc::new(new_text);
+
+        let mut modified_roots = Vec::new();
+        for layer_idx in 0..self.layers.len() {
+            let updates: Vec<(usize, Vec<Range<u32>>)> = {
+                let layer = &self.layers[layer_idx];
+                layer
+                    .slots()
+                    .filter(|&slot| layer.is_text_target(slot))
+                    .filter_map(|slot| {
+                        let old_ranges = layer.ranges(slot);
+                        let new_ranges = map_text_ranges(old_ranges, &edits);
+                        (new_ranges != old_ranges).then_some((slot, new_ranges))
+                    })
+                    .collect()
+            };
+            if updates.is_empty() {
+                continue;
+            }
+            let was_frozen = self.layers[layer_idx].is_frozen();
+            let layer = Arc::make_mut(&mut self.layers[layer_idx]);
+            for (slot, new_ranges) in updates {
+                layer.refresh_text_ranges(slot, &new_ranges);
+                modified_roots.push((layer_idx, slot));
+            }
+            if was_frozen {
+                layer.freeze();
+            }
+        }
+
+        if !modified_roots.is_empty() {
+            let dependents = self.dependent_order_many(&modified_roots);
+            let mut refrozen_layers = BTreeSet::new();
+            for location @ (dep_layer, dep_slot) in dependents {
+                let parents = self.targets_at(location);
+                let ranges = match resolve_target_ranges(parents, |loc| self.ranges_at(loc)) {
+                    Ok(resolved) => resolved,
+                    Err(Error::EmptyEndpoint) => Some(RangeSnapshot::Empty),
+                    Err(error) => return Err(error),
+                };
+                let slice = ranges.as_ref().map_or(&[][..], RangeSnapshot::as_slice);
+                if self.layers[dep_layer].is_frozen() {
+                    refrozen_layers.insert(dep_layer);
+                }
+                Arc::make_mut(&mut self.layers[dep_layer]).refresh_ranges(dep_slot, slice);
+            }
+            for dep_layer in refrozen_layers {
+                Arc::make_mut(&mut self.layers[dep_layer]).freeze();
+            }
+        }
+
+        edits.sort_by_key(|edit| edit.order);
+        Ok(edits
+            .into_iter()
+            .map(|edit| (edit.id, edit.span))
+            .collect())
+    }
+
     fn attach_target(&mut self, parent: Location, (layer, slot): Location) {
         Arc::make_mut(&mut self.layers[layer])
             .dependents
@@ -1520,6 +1734,7 @@ pub struct Span {
     pub(crate) id: Option<SpanId>,
     pub(crate) target: Target,
     pub(crate) attrs: Attributes,
+    pub(crate) replacement: Option<String>,
 }
 
 impl Span {
@@ -1536,6 +1751,7 @@ impl Span {
             id: None,
             target: Target::Span(SpanRef::new(layer, id)),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 
@@ -1567,6 +1783,7 @@ impl Span {
             id: None,
             target: Target::Between(first, last),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
     /// Sets the ID of this span.
@@ -1621,6 +1838,25 @@ impl Span {
     pub fn remove_attr(mut self, key: &str) -> Self {
         self.attrs.remove(key);
         self
+    }
+
+    /// Sets replacement text for an overlay edit span.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Span;
+    /// let edit = Span::from(10..13).with_replacement("kitten");
+    /// assert_eq!(edit.replacement(), Some("kitten"));
+    /// ```
+    pub fn with_replacement(mut self, text: impl Into<String>) -> Self {
+        self.replacement = Some(text.into());
+        self
+    }
+
+    /// Returns the replacement text for this overlay span, if set.
+    pub fn replacement(&self) -> Option<&str> {
+        self.replacement.as_deref()
     }
 
     /// Returns the span's ID, if it has one.
@@ -1696,30 +1932,36 @@ impl From<Range<u32>> for Span {
             id: None,
             target: Target::Text(vec![range]),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 }
 
+pub(crate) fn merge_ranges(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && last.start <= last.end
+            && range.start <= range.end
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 /// Creates a span targeting a vector of document byte ranges.
 impl From<Vec<Range<u32>>> for Span {
-    fn from(mut ranges: Vec<Range<u32>>) -> Self {
-        ranges.sort_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            if let Some(last) = merged.last_mut()
-                && last.start <= last.end
-                && range.start <= range.end
-                && range.start <= last.end
-            {
-                last.end = last.end.max(range.end);
-                continue;
-            }
-            merged.push(range);
-        }
+    fn from(ranges: Vec<Range<u32>>) -> Self {
         Self {
             id: None,
-            target: Target::Text(merged),
+            target: Target::Text(merge_ranges(ranges)),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 }
@@ -2011,6 +2253,14 @@ pub enum Error {
         link: LinkRef,
         endpoint: SpanRef,
     },
+    /// A replacement span was added to a non-overlay layer.
+    NotOverlayLayer(String),
+    /// An overlay span is missing replacement text.
+    MissingReplacement,
+    /// An overlay span must target a single text range.
+    InvalidOverlayTarget,
+    /// Two overlay edits in the same layer overlap.
+    OverlappingOverlay,
 }
 
 impl fmt::Display for Error {
@@ -2050,11 +2300,102 @@ impl fmt::Display for Error {
             Self::UnresolvedLink { link, endpoint } => {
                 write!(f, "link {link:?} has a missing endpoint: {endpoint:?}")
             }
+            Self::NotOverlayLayer(layer) => {
+                write!(f, "layer is not an overlay layer: {layer}")
+            }
+            Self::MissingReplacement => {
+                f.write_str("overlay span must specify replacement text")
+            }
+            Self::InvalidOverlayTarget => {
+                f.write_str("overlay span must target a single text range")
+            }
+            Self::OverlappingOverlay => f.write_str("overlay edits must not overlap"),
         }
     }
 }
 
 impl core::error::Error for Error {}
+
+struct OverlayEdit {
+    orig_start: u32,
+    orig_end: u32,
+    replacement: String,
+    span: Span,
+    id: SpanId,
+    order: usize,
+    new_range: Range<u32>,
+}
+
+impl OverlayEdit {
+    fn delta(&self) -> i64 {
+        i64::from(self.replacement.len() as u32) - i64::from(self.orig_end - self.orig_start)
+    }
+}
+
+fn map_text_ranges(ranges: &[Range<u32>], edits: &[OverlayEdit]) -> Vec<Range<u32>> {
+    let mut mapped = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(new_range) = map_single_range(range, edits) {
+            mapped.push(new_range);
+        }
+    }
+    merge_ranges(mapped)
+}
+
+fn map_single_range(range: &Range<u32>, edits: &[OverlayEdit]) -> Option<Range<u32>> {
+    if range.start == range.end {
+        let pos = map_point(range.start, edits);
+        return Some(pos..pos);
+    }
+    let start = map_start(range.start, edits);
+    let end = map_end(range.end, edits);
+    (start < end).then_some(start..end)
+}
+
+fn map_start(start: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= start {
+            delta += edit.delta();
+        } else if edit.orig_start < start {
+            return edit.new_range.end;
+        } else {
+            break;
+        }
+    }
+    (i64::from(start) + delta) as u32
+}
+
+fn map_end(end: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= end {
+            if edit.orig_start == edit.orig_end && edit.orig_end == end {
+                break;
+            }
+            delta += edit.delta();
+        } else if edit.orig_start < end {
+            return edit.new_range.start;
+        } else {
+            break;
+        }
+    }
+    (i64::from(end) + delta) as u32
+}
+
+fn map_point(point: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= point {
+            delta += edit.delta();
+        } else if edit.orig_start < point {
+            return edit.new_range.start;
+        } else {
+            break;
+        }
+    }
+    (i64::from(point) + delta) as u32
+}
 
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
