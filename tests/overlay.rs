@@ -180,9 +180,7 @@ fn overlay_partial_overlap_and_disjoint_multi_range_merging() {
 
     let left_overlap = doc.add_span("spans", Span::from(7..12)).unwrap(); // "my do"
     let right_overlap = doc.add_span("spans", Span::from(11..16)).unwrap(); // "og so"
-    let split = doc
-        .add_span("spans", Span::from([7..10, 13..16]))
-        .unwrap(); // "my " + " so"
+    let split = doc.add_span("spans", Span::from([7..10, 13..16])).unwrap(); // "my " + " so"
 
     // Delete "dog" (10..13 -> "")
     doc.add_layer(Layer::overlay("edits").with_replacement(10..13, ""))

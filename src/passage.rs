@@ -263,7 +263,8 @@ impl PassageSpan {
         self.local
             .iter()
             .map(|range| {
-                let start = (self.passage_range.start + range.start - self.starting_offset) as usize;
+                let start =
+                    (self.passage_range.start + range.start - self.starting_offset) as usize;
                 let end = (self.passage_range.start + range.end - self.starting_offset) as usize;
                 &self.text[start..end]
             })

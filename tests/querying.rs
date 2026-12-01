@@ -837,7 +837,12 @@ fn highlight_captures_passage_local_hit_offsets() {
     );
 
     // Highlight without expand_to covers the whole passage.
-    let direct = doc.find().with_text("enmity").highlight().get_passage().unwrap();
+    let direct = doc
+        .find()
+        .with_text("enmity")
+        .highlight()
+        .get_passage()
+        .unwrap();
     assert_eq!(direct.hits(), &[0..6]);
 
     // Multiple highlight calls union their hits, and planning does not reorder across highlight().

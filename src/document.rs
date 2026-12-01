@@ -1567,10 +1567,7 @@ impl Document {
         }
 
         edits.sort_by_key(|edit| edit.order);
-        Ok(edits
-            .into_iter()
-            .map(|edit| (edit.id, edit.span))
-            .collect())
+        Ok(edits.into_iter().map(|edit| (edit.id, edit.span)).collect())
     }
 
     fn attach_target(&mut self, parent: Location, (layer, slot): Location) {
@@ -2303,9 +2300,7 @@ impl fmt::Display for Error {
             Self::NotOverlayLayer(layer) => {
                 write!(f, "layer is not an overlay layer: {layer}")
             }
-            Self::MissingReplacement => {
-                f.write_str("overlay span must specify replacement text")
-            }
+            Self::MissingReplacement => f.write_str("overlay span must specify replacement text"),
             Self::InvalidOverlayTarget => {
                 f.write_str("overlay span must target a single text range")
             }

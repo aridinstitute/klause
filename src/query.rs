@@ -226,7 +226,8 @@ impl<'a> Query<'a> {
                 start = end + 1;
             }
         }
-        let mut hits = initial.unwrap_or_else(|| Selection::from_ranges(alloc::vec![doc.text_range()]));
+        let mut hits =
+            initial.unwrap_or_else(|| Selection::from_ranges(alloc::vec![doc.text_range()]));
         let mut highlights: Option<Selection> = None;
         for step in steps {
             hits = match step {

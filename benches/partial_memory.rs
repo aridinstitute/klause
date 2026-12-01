@@ -66,11 +66,7 @@ fn rss_bytes() -> Option<usize> {
     if !output.status.success() {
         return None;
     }
-    let kib: usize = String::from_utf8(output.stdout)
-        .ok()?
-        .trim()
-        .parse()
-        .ok()?;
+    let kib: usize = String::from_utf8(output.stdout).ok()?.trim().parse().ok()?;
     Some(kib * 1024)
 }
 
@@ -126,8 +122,11 @@ fn full_bible() {
         .unwrap();
     let start = jhn1.ranges()[0].start;
     doc.add_layer("highlights").unwrap();
-    doc.add_span("highlights", Span::from(start + 2..start + 50).with_id("hl"))
-        .unwrap();
+    doc.add_span(
+        "highlights",
+        Span::from(start + 2..start + 50).with_id("hl"),
+    )
+    .unwrap();
     let passage = doc.get_passage(span_id("highlights", "hl")).unwrap();
     black_box(passage);
     println!(
@@ -137,7 +136,12 @@ fn full_bible() {
     report("full Bible loaded");
 }
 
-fn partial_slice(label: &str, starting_offset: u32, slice_text: &str, verse_ranges: &[(i64, std::ops::Range<u32>)]) {
+fn partial_slice(
+    label: &str,
+    starting_offset: u32,
+    slice_text: &str,
+    verse_ranges: &[(i64, std::ops::Range<u32>)],
+) {
     let t0 = Instant::now();
     let mut doc = Document::partial(label, starting_offset)
         .with_layer("verses")
@@ -145,11 +149,8 @@ fn partial_slice(label: &str, starting_offset: u32, slice_text: &str, verse_rang
         .with_layer("highlights");
     doc.push(slice_text).unwrap();
     for (v, range) in verse_ranges {
-        doc.add_span(
-            "verses",
-            Span::from(range.clone()).with_attr("verse", *v),
-        )
-        .unwrap();
+        doc.add_span("verses", Span::from(range.clone()).with_attr("verse", *v))
+            .unwrap();
     }
     add_words_offset(&mut doc);
     let elapsed = t0.elapsed();
@@ -179,7 +180,15 @@ fn extract_jhn1_fixture() -> (u32, String, Vec<(i64, std::ops::Range<u32>)>) {
         )
         .get_spans("verses")
         .unwrap();
-    let start = doc.ranges(&verses[0].id().map(|id| klause::SpanRef::new("verses", id.clone())).unwrap()).unwrap()[0].start;
+    let start = doc
+        .ranges(
+            &verses[0]
+                .id()
+                .map(|id| klause::SpanRef::new("verses", id.clone()))
+                .unwrap(),
+        )
+        .unwrap()[0]
+        .start;
     let last_ref = klause::SpanRef::new("verses", verses.last().unwrap().id().unwrap().clone());
     let end = doc.ranges(&last_ref).unwrap().last().unwrap().end;
     let slice_text = doc.slice(start..end).to_owned();
