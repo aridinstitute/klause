@@ -213,7 +213,7 @@ impl<'a> Query<'a> {
                 start = end + 1;
             }
         }
-        let mut hits = initial.unwrap_or_else(|| Selection::from_ranges(alloc::vec![0..doc.len()]));
+        let mut hits = initial.unwrap_or_else(|| Selection::from_ranges(alloc::vec![doc.text_range()]));
         for step in steps {
             hits = match step {
                 Step::Within(selection) => selection.resolve(doc, Some(&hits))?,

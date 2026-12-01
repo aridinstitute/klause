@@ -71,6 +71,9 @@ name = "links"
 [[test]]
 name = "bsb_usj"
 
+[[test]]
+name = "partial"
+
 [[bench]]
 name = "bsb_usj"
 harness = false
@@ -97,6 +100,10 @@ harness = false
 
 [[bench]]
 name = "bible_workload"
+harness = false
+
+[[bench]]
+name = "partial_memory"
 harness = false
 
 [[bench]]

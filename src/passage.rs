@@ -8,6 +8,7 @@ use crate::source::SourceError;
 #[derive(Clone, Debug)]
 pub struct Passage {
     text: Arc<String>,
+    starting_offset: u32,
     range: Range<u32>,
     spans: Vec<PassageSpan>,
     errors: Vec<(String, Arc<SourceError>)>,
@@ -16,12 +17,14 @@ pub struct Passage {
 impl Passage {
     pub(crate) fn new(
         text: Arc<String>,
+        starting_offset: u32,
         range: Range<u32>,
         spans: Vec<PassageSpan>,
         errors: Vec<(String, Arc<SourceError>)>,
     ) -> Self {
         Self {
             text,
+            starting_offset,
             range,
             spans,
             errors,
@@ -61,7 +64,9 @@ impl Passage {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn text(&self) -> &str {
-        &self.text[self.range.start as usize..self.range.end as usize]
+        let start = (self.range.start - self.starting_offset) as usize;
+        let end = (self.range.end - self.starting_offset) as usize;
+        &self.text[start..end]
     }
 
     /// Iterates over all spans that touch this passage in the included layers.
@@ -128,6 +133,7 @@ impl Passage {
 #[derive(Clone, Debug)]
 pub struct PassageSpan {
     text: Arc<String>,
+    starting_offset: u32,
     passage_range: Range<u32>,
     layer: String,
     span: Span,
@@ -139,6 +145,7 @@ pub struct PassageSpan {
 impl PassageSpan {
     pub(crate) fn new(
         text: Arc<String>,
+        starting_offset: u32,
         passage_range: Range<u32>,
         layer: String,
         span: Span,
@@ -164,6 +171,7 @@ impl PassageSpan {
         }
         Some(Self {
             text,
+            starting_offset,
             starts_inside: ranges
                 .first()
                 .is_some_and(|range| range.start >= passage_range.start),
@@ -236,9 +244,9 @@ impl PassageSpan {
         self.local
             .iter()
             .map(|range| {
-                let start = self.passage_range.start + range.start;
-                let end = self.passage_range.start + range.end;
-                &self.text[start as usize..end as usize]
+                let start = (self.passage_range.start + range.start - self.starting_offset) as usize;
+                let end = (self.passage_range.start + range.end - self.starting_offset) as usize;
+                &self.text[start..end]
             })
             .collect()
     }

@@ -20,6 +20,7 @@ use crate::source::SourceError;
 #[derive(Clone, Debug)]
 pub struct Document {
     id: String,
+    starting_offset: u32,
     text: Arc<String>,
     layers: Vec<Arc<Layer>>,
     pub(crate) link_sets: Vec<LinkSet<SpanRef>>,
@@ -38,11 +39,47 @@ impl Document {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            starting_offset: 0,
             text: Arc::new(String::new()),
             layers: Vec::new(),
             link_sets: Vec::new(),
             attrs: Attributes::default(),
         }
+    }
+
+    /// Creates an empty partial document starting at the given byte offset.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let mut doc = Document::partial("JHN 1", 1500);
+    /// let range = doc.push("In the beginning")?;
+    /// assert_eq!(range, 1500..1516);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn partial(id: impl Into<String>, starting_offset: u32) -> Self {
+        Self::new(id).with_starting_offset(starting_offset)
+    }
+
+    /// Sets the starting byte offset for this document and returns it.
+    ///
+    /// Panics if text has already been pushed to the document.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let doc = Document::new("JHN 1").with_starting_offset(1500);
+    /// assert_eq!(doc.starting_offset(), 1500);
+    /// ```
+    pub fn with_starting_offset(mut self, starting_offset: u32) -> Self {
+        assert!(
+            self.is_empty(),
+            "cannot set starting_offset after text has been pushed"
+        );
+        self.starting_offset = starting_offset;
+        self
     }
 
     /// Appends values to an attribute on this document.
@@ -175,7 +212,7 @@ impl Document {
                 return Err(Error::SplitsCharacter);
             }
         }
-        let start = self.len();
+        let start = self.end_offset();
         let added = u32::try_from(text.len()).map_err(|_| Error::TooLong)?;
         let end = start.checked_add(added).ok_or(Error::TooLong)?;
         Arc::make_mut(&mut self.text).push_str(&text);
@@ -459,6 +496,38 @@ impl Document {
         &self.id
     }
 
+    /// Returns the starting byte offset of the document text.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let doc = Document::partial("JHN 1", 1500);
+    /// assert_eq!(doc.starting_offset(), 1500);
+    /// ```
+    pub fn starting_offset(&self) -> u32 {
+        self.starting_offset
+    }
+
+    /// Returns the exclusive end byte offset of the document text.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let mut doc = Document::partial("JHN 1", 1500);
+    /// doc.push("In the beginning")?;
+    /// assert_eq!(doc.end_offset(), 1516);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn end_offset(&self) -> u32 {
+        self.starting_offset + self.len()
+    }
+
+    pub(crate) fn text_range(&self) -> Range<u32> {
+        self.starting_offset..self.end_offset()
+    }
+
     /// Returns the length of the document text in bytes.
     ///
     /// # Example
@@ -514,7 +583,15 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn slice(&self, range: Range<u32>) -> &str {
-        &self.text[range.start as usize..range.end as usize]
+        let start = range
+            .start
+            .checked_sub(self.starting_offset)
+            .expect("slice start is before document starting_offset") as usize;
+        let end = range
+            .end
+            .checked_sub(self.starting_offset)
+            .expect("slice end is before document starting_offset") as usize;
+        &self.text[start..end]
     }
 
     /// Returns the first value for the given attribute key, if present.
@@ -646,11 +723,17 @@ impl Document {
     }
 
     fn validate_range(&self, range: &Range<u32>) -> Result<(), Error> {
-        if range.start > range.end || range.end > self.len() {
+        if range.start < self.starting_offset
+            || range.start > range.end
+            || range.end > self.end_offset()
+        {
             return Err(Error::OutOfRange(range.clone()));
         }
         for position in [range.start, range.end] {
-            if !self.text.is_char_boundary(position as usize) {
+            if !self
+                .text
+                .is_char_boundary((position - self.starting_offset) as usize)
+            {
                 return Err(Error::NotCharBoundary(position));
             }
         }
@@ -699,7 +782,7 @@ impl Document {
         let indices = self.matching_layer_indices(filter)?;
         // Source results must still be validated, even when hits are empty.
         // Keeping the full source read also preserves its error behavior.
-        if hits.ranges() == core::slice::from_ref(&(0..self.len())) {
+        if hits.ranges() == core::slice::from_ref(&self.text_range()) {
             return self.selection_for_filter(filter);
         }
         if indices.iter().any(|&index| self.layers[index].is_source()) {
@@ -767,7 +850,7 @@ impl Document {
         hits: &Selection,
     ) -> Result<usize, Error> {
         let mut count = 0;
-        let full = hits.ranges() == core::slice::from_ref(&(0..self.len()));
+        let full = hits.ranges() == core::slice::from_ref(&self.text_range());
         for index in self.matching_layer_indices(filter)? {
             let layer = &self.layers[index];
             if full && !filter.has_conditions() && !layer.is_source() {
@@ -844,7 +927,7 @@ impl Document {
         let source = layer.span_source().unwrap();
         source
             .find_spans(filter)
-            .unwrap_or_else(|| source.get_spans(0..self.len()))
+            .unwrap_or_else(|| source.get_spans(self.text_range()))
             .map_err(|error| Error::Source {
                 layer: layer.id().into(),
                 error,
@@ -1013,6 +1096,7 @@ impl Document {
                 for slot in layer.touching_slots(&range) {
                     if let Some(passage_span) = crate::passage::PassageSpan::new(
                         self.text.clone(),
+                        self.starting_offset,
                         range.clone(),
                         layer.id().into(),
                         layer.materialize(slot),
@@ -1046,6 +1130,7 @@ impl Document {
                 let ranges = self.selection_from_ranges(ranges)?.ranges().to_vec();
                 if let Some(passage_span) = crate::passage::PassageSpan::new(
                     self.text.clone(),
+                    self.starting_offset,
                     range.clone(),
                     layer.id().into(),
                     span,
@@ -1059,7 +1144,13 @@ impl Document {
             spans.extend(layer_passage_spans);
         }
 
-        Ok(Passage::new(self.text.clone(), range, spans, errors))
+        Ok(Passage::new(
+            self.text.clone(),
+            self.starting_offset,
+            range,
+            spans,
+            errors,
+        ))
     }
 
     fn span_location(&self, reference: &SpanRef) -> Option<(usize, usize)> {

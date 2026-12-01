@@ -871,7 +871,7 @@ impl LinkSet<SpanRef> {
         let mut slots = Vec::new();
         {
             let index = self.index();
-            let full = hits.ranges() == core::slice::from_ref(&(0..doc.len()));
+            let full = hits.ranges() == core::slice::from_ref(&doc.text_range());
             for &(_, layer_code) in self.side_groups[side].keys() {
                 let Some(layer) = doc.layer(self.tables.layers.name(layer_code)) else {
                     continue;
@@ -928,7 +928,7 @@ impl LinkSet<CorpusSpanRef> {
         let mut slots = Vec::new();
         {
             let index = self.index();
-            let full = hits.ranges() == core::slice::from_ref(&(0..origin.len()));
+            let full = hits.ranges() == core::slice::from_ref(&origin.text_range());
             for (&(_, layer_code), _) in
                 self.side_groups[side].range((doc_code, 0)..=(doc_code, u32::MAX))
             {
