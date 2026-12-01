@@ -52,11 +52,20 @@ name = "bible"
 [[test]]
 name = "corpus"
 
+[[test]]
+name = "links"
+
+[[test]]
+name = "corpus_links"
+
 [[example]]
 name = "corpus"
 
 [[example]]
 name = "quickstart"
+
+[[example]]
+name = "links"
 
 [[test]]
 name = "bsb_usj"
@@ -87,4 +96,16 @@ harness = false
 
 [[bench]]
 name = "bible_workload"
+harness = false
+
+[[bench]]
+name = "position_lookup"
+harness = false
+
+[[bench]]
+name = "links"
+harness = false
+
+[[bench]]
+name = "link_memory"
 harness = false

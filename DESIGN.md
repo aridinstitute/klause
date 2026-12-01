@@ -14,13 +14,14 @@ through `IntoDocument` and read accessors.
 
 - **`Document`**: an ID, attributes, a UTF-8 text that only grows at the end, and named layers.
 - **`Corpus`**: documents indexed by unique IDs, with independent layers and byte offsets.
-- **`CorpusQuery`**: selects documents, runs a `Query` in each, then returns document-qualified results or aggregate counts.
+- **`CorpusQuery`**: runs document queries in stages separated by link hops, then returns document-qualified results or aggregate counts.
 - **`Span`**: one annotation. It marks some of the document's text, has attributes, and has an ID unique in its
   layer.
 - **`Layer`**: a named group of spans. A *stored* layer keeps its spans in the document. A *source* layer asks your
   own code for its spans every time they are needed.
 - **`Value`**: the type of data an attribute holds: null, bool, integer, float, or string.
 - **`SpanRef`**: the address of one span: its layer ID and its span ID. It holds no span data.
+- **`Link`**: a named-set relationship between groups of spans. A `CorpusSpanRef` qualifies a span reference with a document ID.
 - **`Selection`**: a sorted list of non-overlapping byte ranges of the text.
 - **`Passage`**: one range of the text, together with every span that touches it.
 - **`SpanFilter`**: a description of spans, such as "spans in `morph` whose `pos` is `verb`".
@@ -177,8 +178,7 @@ Span::on_ref(&span_ref)                       // another span, by SpanRef
 - A span that targets another span follows it: its ranges are always that span's current ranges. Morphology tags
   target word spans this way.
 - A span can only target a span that already exists, so chains of targets never form a cycle.
-- There is no link target. Model a cross-reference as an ordinary span targeting its local origin with a destination
-  identifier stored as an attribute, and resolve that destination in application code.
+- Links are separate from span targets. Use a [link set](#links) for cross-references and alignments.
 
 ```rust
 use klause::Target;
@@ -393,6 +393,7 @@ doc.find()
 | `.followed_by(f, d)`      | The hit ranges that have a range of a span matching `f` starting after them within `d`.  |
 | `.preceded_by(f, d)`      | The hit ranges that have a range of a span matching `f` ending before them within `d`.   |
 | `.expand_to(f)`           | The union of the ranges of every span matching `f` that touches a hit range.             |
+| `.follow_links(set)` / `.follow_links_back(set)` | The union of opposite-side endpoint ranges for links whose origins touch a hit. |
 
 `x` is any `IntoSelection`; `f` is a `SpanFilter` or a layer ID.
 
@@ -407,7 +408,7 @@ returned selections merge touching or overlapping matches.
 - `Distance::at_most(n, layer)`: at most `n` distinct spans in `layer` have at least one range wholly inside the gap;
 - `Distance::bytes(n)`: at most `n` bytes in between.
 
-**Order.** Between two `expand_to` steps, selection restrictions (`within`, `outside`, `in_layer`, and `in_span`)
+**Order.** Between expansions and link hops, selection restrictions (`within`, `outside`, `in_layer`, and `in_span`)
 run first, text searches second, and proximity filters last, regardless of where those steps appear in the chain.
 For example, `with_text("the earth").in_span("verses", "GEN 1:1")` searches only in the selected verse. The planner
 uses layer sizes and available attribute-index cardinalities to order selection work, and uses narrowed hits to
@@ -418,8 +419,9 @@ Text searches retain their relative order because each searches within the match
 Selection steps that may contain points also retain their place among selection steps: inclusive point
 boundaries make their order significant. Unknown custom selectors and source selectors are treated
 conservatively in the same way. Proximity filters run after text search; their order is estimated before execution.
-`expand_to` replaces the hits and is a hard planning boundary: steps before it see the old hits and steps after it
-see the new ones. A step's errors still surface even if an earlier planned step produces no hits.
+`expand_to` and both link traversal steps replace the hits and are hard planning boundaries: steps before one see
+the old hits and steps after it see the new ones. A step's errors still surface even if an earlier planned step
+produces no hits.
 
 **Passage layers.** `.with_layers(["words", "structure"])` limits which layers' spans the passages from
 `get_passages` and `get_passage` contain. It doesn't affect the other steps.
@@ -450,12 +452,12 @@ results match the corresponding `doc.find().within(x)` chains. Custom selectors 
 `document(id)` borrows a document, `documents()` iterates in ascending ID order, and `remove_document(id)` returns
 ownership. To edit a document in place logically, remove it, edit it, and add it back under its ID.
 
-`corpus.find()` starts with all documents. `in_documents(ids)` replaces the eligible ID list, deduplicates it, and
-validates every requested ID at execution. `filter_documents` takes a predicate on `&Document`, so callers can select
-by metadata (`attr` or `values`) or layer availability. Multiple predicates are ANDed and run before document queries,
-regardless of their placement in the chain. Each selected document gets a fresh query with the same steps and its own
-planner and indexes. `within` and `outside` take cloneable `IntoSelection` values, resolved separately in each document.
-Text and proximity matches cannot cross document boundaries.
+`corpus.find()` starts with all documents. `in_documents(ids)` replaces the eligible ID list for its stage,
+deduplicates it, and validates every requested ID at execution. `filter_documents` takes a predicate on `&Document`,
+so callers can select by metadata (`attr` or `values`) or layer availability. Multiple predicates are ANDed and
+run before document queries in that stage. Each eligible document gets its own query, planner, and indexes.
+`within` and `outside` take cloneable `IntoSelection` values, resolved separately in each document. Text and
+proximity matches cannot cross document boundaries; only corpus-owned links can move hits between documents.
 
 ```rust
 use klause::{Corpus, Document, Value, spans_in};
@@ -486,10 +488,39 @@ Materialized results follow ascending document ID order, then the document query
 from the corpus; the selection, passage, or span data is owned. To load exactly one passage from a specific document,
 look it up with `document(id)` and use that document's `get_passage`.
 
+Use `visit_selections`, `visit_passages`, and `visit_spans` to consume results without retaining earlier
+documents' results. Visitors still materialize each document's results and stop at the first query or callback
+error; prior callback effects are not rolled back. A link hop holds the destination frontier (the reached ranges
+grouped by document) until the next stage can query it.
+
 `CorpusError::UnknownDocument` reports an invalid explicit ID. `CorpusError::Query { document, error }` identifies
 which selected document failed. Required layers must exist in each document that uses them; they are not silently
 skipped. Passage source errors remain attached to their individual passages as with document queries. With no
 eligible documents, results are empty and counts are zero.
+
+## Links
+
+A document owns named link sets of local `SpanRef` endpoints, independently of any corpus. A corpus owns named
+link sets of `CorpusSpanRef` endpoints, each identifying a document, layer, and span. A link joins one or more
+`from` spans to one or more `to` spans. Its optional integer or string ID is scoped to its owner and set; it can
+also carry attributes. `links_from` and `links_to` look up exact endpoint identities in either direction.
+
+Adding or replacing a link rejects empty sides and unresolved or source-layer endpoints, without changing the
+link set. Repeated endpoints on each side are kept only once. Links do not store offsets: replacing a span
+changes the reached ranges, while removing a span or document leaves its link references intact. Local links move
+with a removed document; corpus links stay in the corpus. Use `missing_endpoints()` to inspect broken references.
+Restoring the original document, layer, and span IDs makes those endpoints resolve again.
+
+In `follow_links(set)`, a link matches if any live `from` endpoint touches a current hit. The hop replaces
+the hits with the union of all matched links' `to` ranges. `follow_links_back(set)` swaps the sides. A reached
+link with an unresolved endpoint on either side produces an error. Cycles are allowed; each step follows only
+one hop. Ordinary final verbs operate on the resulting hits, counting a matching span only once per document
+even if several links reach it.
+
+Corpus traversal combines the named corpus set and the same-named sets in eligible origin documents. A set absent
+throughout that scope is an error. Each hop starts a new stage: for example, `.in_documents(["en"])` before an
+alignment hop selects English origins, but does not exclude Hebrew destinations. Document filters after the hop
+apply to destinations. See the [links example](examples/links.rs).
 
 ## Source layers
 
@@ -552,7 +583,7 @@ cover them; `structure` marks poetry lines; `morph` targets words; `notes` holds
 cross-references. In an application this code lives in an `IntoDocument` implementation.
 
 ```rust
-use klause::{Document, Span};
+use klause::{Document, Link, Span, span_id};
 
 let mut bible = Document::new("BSB")
     .with_attr("title", "Berean Standard Bible")
@@ -563,7 +594,7 @@ let mut bible = Document::new("BSB")
     .with_layer("structure")
     .with_layer("morph")
     .with_layer("notes")
-    .with_layer("xrefs");
+    .with_link_set("xrefs");
 
 // Genesis 3:15: one row per poetry line, with its indent and each word with the text after it.
 let lines: [(i64, &[(&str, &str)]); 4] = [
@@ -600,8 +631,11 @@ bible.add_span("morph", Span::on("words", 1_003_015_005_u64)
 bible.add_span("notes", Span::from(bible.len()..bible.len())
     .with_attr("body", "Or He will bruise your head, and you will bruise his heel"))?;
 
-// A cross-reference from this verse to another, named by verse ID.
-bible.add_span("xrefs", Span::on("verses", "GEN 3:15").with_attr("to", "ROM 16:20"))?;
+// After loading both verse spans, link them by ID.
+bible.add_link("xrefs", Link::new(
+    span_id("verses", "GEN 3:15"),
+    span_id("verses", "ROM 16:20"),
+))?;
 ```
 
 ### Reading a verse for display
@@ -618,8 +652,10 @@ for line in p.spans_in("structure") {
 for note in p.spans_in("notes") {
     note.local();                     // [142..142]: draw the marker here
 }
-for x in p.spans_in("xrefs") {
-    let to = x.attr("to").unwrap();   // "ROM 16:20"
+if let Some(xrefs) = bible.link_set("xrefs") {
+    for link in xrefs.links_from(&span_id("verses", "GEN 3:15")) {
+        let destinations = link.to();  // includes the span ref for "ROM 16:20"
+    }
 }
 
 // A plain reading view: text and poetry lines only.
@@ -635,7 +671,7 @@ use klause::{spans_in, Distance};
 bible.find().within(spans_in("morph").with_attr("strongs", "H342")).get_spans("verses")?;
 
 // Verses that cross-reference Romans 16:20: the reverse direction of `xrefs`.
-bible.find().within(spans_in("xrefs").with_attr("to", "ROM 16:20")).get_spans("verses")?;
+bible.find().in_span("verses", "ROM 16:20").follow_links_back("xrefs").get_spans("verses")?;
 
 // A phrase, ignoring case, within one book.
 bible.find().in_span("books", "GEN").with_text_folded("seed of the woman").get_passages()?;
@@ -688,6 +724,10 @@ bible.find().in_span("books", "GEN").in_layer("highlights").expand_to("verses").
 - **Targets.** Text spans store their ranges once. Only spans targeting other spans cache resolved ranges.
   Parallel layers can infer same-ID links in both directions. Other targets are interned and use sparse reverse
   edges; replacement refreshes downstream range caches and removal cascades to dependent spans.
+- **Links.** Each link set interns repeated endpoint identifiers and stores the two sides in flat columns. A lazy
+  sorted endpoint index supports both directions and is discarded on a link edit. Narrow hops start with the relevant
+  layer position indexes; they do not scan every link once indexed. Borrowed link reads materialize individual
+  links into a stable-address cache. Queries use the compact columns without filling that cache.
 - **Position index.** A balanced interval index sorted by start, with each subtree's maximum end. It is rebuilt lazily
   after span edits on the next lookup. Each resolved range gets an entry, and lookups deduplicate matching slots.
 - **Attribute index.** A lazy per-layer map from attribute keys and exact values to matching slots. One indexed exact
@@ -701,7 +741,7 @@ bible.find().in_span("books", "GEN").in_layer("highlights").expand_to("verses").
 
 ### Queries
 
-A query collects its steps and runs them at the final verb. Between expansions, the planner applies eligible selection
+A query collects its steps and runs them at the final verb. Between expansions or link hops, the planner applies eligible selection
 work in cost order, preserving point-sensitive and unknown selectors as boundaries. Text steps run in builder order
 on narrowed hits. Proximity filters run last in estimated cost order. Corpus queries do not change these rules.
 
@@ -738,7 +778,7 @@ remain above budget.
 
 | Earlier design or sketch | Current implementation |
 | :-- | :-- |
-| A corpus could own shared stored/source layers and cross-document links, and accept document-qualified offsets or span refs directly. | Only documents own layers. Corpus queries apply document-local selectors to each selected document and attach IDs to results. There is no `Span::link`, `SpanRef::in_doc`, built-in persistence, or anchoring. |
+| A corpus could own shared stored/source layers or accept document-qualified offsets directly. | Only documents own layers and offsets. Corpus-owned links use document-qualified span IDs. Built-in persistence and anchoring are still out of scope. |
 | Corpus metadata filters used a dedicated `docs()` selector. | `in_documents` selects IDs and `filter_documents` accepts a predicate on `&Document`. |
 | Attribute lookup interned strings, intersected multiple indexed conditions, and binary-searched numeric ranges. | Exact-value indexes hold string keys and narrow by one exact predicate. String values are still stored on spans. Range predicates test values as `f64`, which can round large integers. |
 | Folded text would be cached and extended on append, with only `Mn` marks ignored. | Searches refold the hits on every call and ignore all Unicode marks. They lowercase each character rather than applying full Unicode case folding. Literal and folded matching also differ in handling overlapping candidates. |

@@ -20,6 +20,71 @@ fn verbs() -> klause::SpanFilter {
 }
 
 #[test]
+fn position_lookup_distinguishes_characters_ranges_and_point_annotations() {
+    let mut doc = Document::new("positions")
+        .with_layer("spans")
+        .with_layer("tags");
+    doc.push("aébcd").unwrap();
+    let covering = doc
+        .add_span("spans", Span::from(0..6).with_id("covering"))
+        .unwrap();
+    doc.add_span("spans", Span::from(1..3).with_id("character"))
+        .unwrap();
+    doc.add_span("spans", Span::from(3..5).with_id("next"))
+        .unwrap();
+    doc.add_span("spans", Span::from(1..1).with_id("point"))
+        .unwrap();
+    doc.add_span("spans", Span::from([0..1, 5..6]).with_id("split"))
+        .unwrap();
+    doc.add_span("tags", Span::on_ref(&covering).with_id("tag"))
+        .unwrap();
+
+    // Expected IDs are independent of the lookup implementation.
+    for (range, expected) in [
+        (1..1, vec!["point"]),
+        (1..3, vec!["character", "covering", "point", "tag"]),
+        (2..2, vec![]), // Not a UTF-8 character boundary.
+        (3..5, vec!["covering", "next", "tag"]),
+        (4..6, vec!["covering", "next", "split", "tag"]),
+        (6..6, vec![]),
+    ] {
+        if range.start == 2 {
+            assert!(matches!(
+                doc.get_passage(range.clone()),
+                Err(Error::NotCharBoundary(2))
+            ));
+            assert!(matches!(
+                doc.find().within(range).get_spans(all_spans()),
+                Err(Error::NotCharBoundary(2))
+            ));
+            continue;
+        }
+        // Check first reads and repeated reads after lazy index construction.
+        for _ in 0..2 {
+            let mut from_query: Vec<_> = doc
+                .find()
+                .within(range.clone())
+                .get_spans(all_spans())
+                .unwrap()
+                .iter()
+                .map(|s| s.id().unwrap().clone())
+                .collect();
+            let mut from_passage: Vec<_> = doc
+                .get_passage(range.clone())
+                .unwrap()
+                .spans()
+                .map(|s| s.id().unwrap().clone())
+                .collect();
+            let expected: Vec<_> = expected.iter().map(|id| SpanId::from(*id)).collect();
+            from_query.sort();
+            from_passage.sort();
+            assert_eq!(from_query, expected, "query {range:?}");
+            assert_eq!(from_passage, expected, "passage {range:?}");
+        }
+    }
+}
+
+#[test]
 fn a_query_without_steps_hits_the_whole_text() {
     let doc = genesis();
 

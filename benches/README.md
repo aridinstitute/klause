@@ -1,5 +1,66 @@
 # Benchmarks
 
+## Position and range lookup
+
+```sh
+cargo bench --locked --bench position_lookup -- --noplot
+```
+
+The existing APIs accept UTF-8 byte ranges, not bare positions:
+
+```rust
+// All annotations touching a range, with their layer IDs:
+let passage = doc.get_passage(start..end)?;
+for span in passage.spans() {
+    let reference = span.to_ref();
+}
+
+// Owned spans without layer IDs:
+let spans = doc.find().within(start..end).get_spans(klause::all_spans())?;
+```
+
+For a character at byte position `pos`, use
+`pos..pos + doc.text()[pos as usize..].chars().next().unwrap().len_utf8() as u32`.
+Validate that `pos` is a character boundary and is less than `doc.len()` first.
+This returns spans overlapping the character, not spans containing the entire
+query range. Point annotations at either end of the character range are also
+included. A zero-width query (`pos..pos`) only returns point annotations exactly
+there; it does **not** return non-empty spans covering that position. There is
+currently no direct cursor-point containment API.
+
+The benchmark reuses the full Bible workload below (about 4.5 MB, 2.02 million
+stored spans, nine layers including 10,000 source highlights). It looks up a
+single character inside the middle word and a 64-character range starting there.
+It compares `get_passage` with `find().within(...).get_spans(all_spans())`.
+Passages preserve each annotation's layer ID, unlike the owned `Span` query
+result.
+
+Each cold iteration builds a new document outside the timer. Warm iterations
+reuse a document after both lookup paths have run. Timings include query
+construction, result materialization and destruction, and in-memory source
+access, but not fixture construction or document destruction. The passage path
+builds lazy position indexes on its first call; the all-span query currently
+scans stored spans and reads the source across the document even for narrow hits.
+Real source I/O is not measured. Criterion uses 10 samples, a one-second warmup
+and a three-second measurement target.
+
+### Local results, 2026-11-23
+
+Darwin arm64, 14 logical CPUs, 48 GB RAM, single-threaded release build,
+default features. Criterion point estimates:
+
+| Lookup | Matching spans | Passage, cold | Passage, warm | All-span query, cold | All-span query, warm |
+| :-- | --: | --: | --: | --: | --: |
+| One character | 18 | 17.94 ms | 3.09 µs | 6.55 ms | 5.56 ms |
+| 64 characters | 40 | 18.61 ms | 5.74 µs | 6.42 ms | 5.37 ms |
+
+These measure two fixed locations, not random-access or tail latency. Cold
+passage time is dominated by indexing the stored layers. Criterion extended
+the cold sampling periods to collect all 10 samples because untimed document
+construction also consumes wall time.
+
+## Stored spans and filtering
+
 Run the stored-span benchmarks:
 
 ```sh
@@ -265,6 +326,100 @@ allocation for duplicate checks, brought that case down to 22.36 ms. This case
 has only two distinct values and does not measure high-cardinality aggregation
 such as Strong's frequencies. This suite also does not validate the complete
 single-document Bible workload or its memory target.
+
+## Links and corpus result visitors
+
+```sh
+cargo bench --locked --bench links -- --noplot
+cargo bench --locked --bench link_memory                       # every scenario, each in a fresh process
+cargo bench --locked --bench link_memory -- --scenario corpus  # one scenario
+```
+
+The fixture (`benches/links/fixture.rs`) has two translations, `en` and `he`,
+each with 878,000 word spans and 31,358 verse spans. Every ten-word block has
+six one-to-one alignment groups, one two-to-two, one one-to-two, and one
+one-to-one that shares its Hebrew word: 790,200 corpus-owned links and
+1,843,800 endpoints. `fanout` puts one Hebrew word in 10,000 links; `wide` is
+one link from 10,000 English words. The English document also owns 340,000
+local verse-to-verse cross-references with string IDs. `corpus_results` reuses
+the 66-document, 792,000-word fixture from `benches/corpus.rs`.
+
+| Group | What it measures |
+| :-- | :-- |
+| `links_build` | Adding prepared integer-ID and string-ID alignments, and local cross-references. Excludes building documents and link inputs. |
+| `links_lookup` | Warm endpoint lookups in both directions, lookup by string ID, and a 10,000-link fanout. |
+| `links_traversal` | Warm verse traversal in both directions, a 10,000-endpoint group, local reverse cross-references, Bible-wide traversal, and cold verse traversal on a fresh corpus. |
+| `corpus_results` | Collecting versus visiting spans, passages, and selections. |
+
+`link_memory` counts requested heap bytes with a counting global allocator
+and samples RSS with `ps`. It reports live and peak heap at each stage, bytes
+per link and per endpoint, index growth after the first traversal, and the
+peak heap of collected versus visited results.
+
+### Local results, 2026-11-24
+
+Apple M4 Pro, macOS arm64, default features, single-threaded release. Requested
+heap is reported in decimal MB. "Peak extra heap" is measured above the live
+heap immediately before that operation, not above an empty process.
+
+| Unlinked corpus | 1 document | 12 documents | 66 documents |
+| :-- | --: | --: | --: |
+| Loaded heap, before indexes | 0.5 MB | 5.6 MB | 30.6 MB |
+| Retained heap added by the first verb count | 0.1 MB | 0.9 MB | 4.9 MB |
+| Peak extra heap, collect all spans | 6.5 MB | 61.6 MB | 383.3 MB |
+| Peak extra heap, visit all spans | 6.5 MB | 6.5 MB | 6.5 MB |
+
+At 66 documents (792,000 spans), visiting uses about 1/59 of the peak extra heap.
+The visitor drops each document's results before processing the next; it still
+materializes a document's matches. This benchmark's callbacks discard results.
+
+| Link fixture | Document heap before links | Added live link heap, before indexes | Bytes/link | Bytes/endpoint membership |
+| :-- | --: | --: | --: | --: |
+| Integer-ID alignments | 58.3 MB | 57.7 MB | 73.0 | 31.3 |
+| String-ID alignments | 58.3 MB | 142.7 MB | 180.6 | 77.4 |
+| Fanout and wide sets | 58.3 MB | 0.9 MB | 95.0 | 31.7 |
+| String-ID local cross-references | 29.1 MB | 63.5 MB | 186.8 | 93.4 |
+
+Both alignment variants use integer word-span IDs; the difference here is
+the link IDs. Bytes per link and per endpoint membership are two ways to
+divide the same heap delta, not additive costs. The first Bible-wide hop and
+word count took 151 ms with integer link IDs and 153 ms with string IDs.
+Both retained another 36.9 MB (the endpoint index) and peaked at 81.1 MB of
+extra heap. Post-query RSS was 177.4 MB and 285.0 MB respectively; RSS can
+include pages the allocator kept after freeing temporary allocations.
+
+The initial integer-ID run was still in the final span count when profiled
+after 25 seconds: it walked the destination hit list for each span.
+The count now finds overlapping candidates in sorted hits by binary search.
+Reserving endpoint-index capacity and sorting without stable-sort scratch
+reduced the hop's peak extra heap from 86.2 MB to 81.1 MB in this fixture.
+
+| Operation | Criterion point estimate |
+| :-- | --: |
+| Add all alignments, integer / string IDs | 139 ms / 379 ms |
+| Add all local cross-references | 274 ms |
+| Warm integer endpoint lookup, forward / reverse | 77 ns / 82 ns |
+| Warm lookup by string link ID | 60 ns |
+| Warm reverse lookup, 10,000 links | 38.8 µs |
+| Warm verse traversal and word count, forward / reverse | 3.07 ms / 3.05 ms |
+| Cold verse traversal and word count, forward | 84.8 ms |
+| Warm local reverse traversal and verse materialization | 163 µs |
+| Warm reverse traversal and count, 10,000 endpoints | 8.62 ms |
+| Warm Bible-wide traversal and word count | 74.8 ms |
+| Collect / visit 792,000 spans | 81.5 ms / 67.9 ms |
+| Collect / visit 99,000 passages | 56.4 ms / 49.9 ms |
+| Collect / visit selections from 66 documents | 1.08 ms / 1.06 ms |
+
+Timing uses 10 samples, a one-second warmup and a three-second measurement
+target (extended for slower cases). Cold verse traversal includes lazy index
+construction; warm endpoint lookup reuses both the index and materialized
+links. Traversal timings include the final count or materialization, not
+just the hop. These fixtures are synthetic and do not measure source I/O.
+
+A separate `corpus --quick` run of the existing non-link workloads measured
+warm verb counts of 20.6 µs, 247 µs and 1.35 ms at 1, 12 and 66 documents,
+and a first verb count of 3.75 ms at 66. This is a current snapshot, not a
+paired comparison with the historical timings above.
 
 ## Full Bible workload
 

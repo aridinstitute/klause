@@ -20,6 +20,7 @@ mod corpus;
 
 mod document;
 mod layer;
+mod link;
 mod passage;
 mod query;
 mod selection;
@@ -30,6 +31,9 @@ pub use document::{
     Document, Error, IntoDocument, IntoValues, Span, SpanId, SpanRef, Target, Value,
 };
 pub use layer::Layer;
+pub use link::{
+    CorpusSpanRef, Endpoint, IntoEndpoints, Link, LinkId, LinkRef, LinkSet, MissingEndpoint,
+};
 pub use passage::{Passage, PassageSpan};
 pub use query::{Distance, Query};
 pub use selection::{

@@ -3,6 +3,7 @@ use core::{fmt, ops::Range};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::layer::{IdRef, Layer};
+use crate::link::{LinkRef, LinkSet};
 use crate::passage::Passage;
 use crate::query::Query;
 use crate::selection::{IntoSelection, Selection, SpanFilter, SpanView};
@@ -14,6 +15,7 @@ pub struct Document {
     id: String,
     text: Arc<String>,
     layers: Vec<Layer>,
+    pub(crate) link_sets: Vec<LinkSet<SpanRef>>,
     attrs: Attributes,
 }
 
@@ -31,6 +33,7 @@ impl Document {
             id: id.into(),
             text: Arc::new(String::new()),
             layers: Vec::new(),
+            link_sets: Vec::new(),
             attrs: Attributes::default(),
         }
     }
@@ -1094,20 +1097,19 @@ impl RangeSnapshot {
     }
 }
 pub(crate) fn span_ranges_touch(ranges: &[Range<u32>], selection: &Selection) -> bool {
+    let hits = selection.ranges();
     ranges.iter().any(|span| {
-        selection.ranges().iter().any(|hit| {
-            if span.start == span.end {
-                if hit.start == hit.end {
-                    span.start == hit.start
-                } else {
-                    hit.start <= span.start && span.start <= hit.end
-                }
-            } else if hit.start == hit.end {
-                false
-            } else {
-                span.start < hit.end && hit.start < span.end
-            }
-        })
+        // Normalized hits are disjoint and sorted by both start and end.
+        if span.start == span.end {
+            let i = hits.partition_point(|hit| hit.end < span.start);
+            hits.get(i).is_some_and(|hit| hit.start <= span.start)
+        } else {
+            let i = hits.partition_point(|hit| hit.end <= span.start);
+            hits[i..]
+                .iter()
+                .take_while(|hit| hit.start < span.end)
+                .any(|hit| hit.start < hit.end)
+        }
     })
 }
 
@@ -1372,7 +1374,7 @@ impl From<&str> for SpanId {
 }
 
 /// A reference to a span by layer and span ID. It does not hold the annotation or its text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SpanRef {
     layer: String,
     id: SpanId,
@@ -1566,6 +1568,10 @@ impl Attributes {
             .into_iter()
             .flat_map(|(_, values)| values)
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// An error from editing a document, resolving a selection, or running a query.
@@ -1581,8 +1587,26 @@ pub enum Error {
     NotCharBoundary(u32),
     SplitsCharacter,
     TooLong,
-    NotOne { found: usize },
-    Source { layer: String, error: SourceError },
+    NotOne {
+        found: usize,
+    },
+    Source {
+        layer: String,
+        error: SourceError,
+    },
+    UnknownLinkSet(String),
+    DuplicateLinkSet(String),
+    UnknownLink(LinkRef),
+    DuplicateLinkId(LinkRef),
+    /// A link with no `from` or no `to` endpoints.
+    EmptyLink,
+    /// A link endpoint in a source layer; links connect stored spans only.
+    SourceEndpoint(SpanRef),
+    /// Query traversal reached a link whose endpoint no longer exists.
+    UnresolvedLink {
+        link: LinkRef,
+        endpoint: SpanRef,
+    },
 }
 
 impl fmt::Display for Error {
@@ -1608,6 +1632,17 @@ impl fmt::Display for Error {
             Self::Source { layer, error } => {
                 write!(f, "source layer {layer} failed: {error}")
             }
+            Self::UnknownLinkSet(set) => write!(f, "unknown link set: {set}"),
+            Self::DuplicateLinkSet(set) => write!(f, "duplicate link set: {set}"),
+            Self::UnknownLink(link) => write!(f, "unknown link: {link:?}"),
+            Self::DuplicateLinkId(link) => write!(f, "duplicate link ID: {link:?}"),
+            Self::EmptyLink => f.write_str("link needs at least one endpoint on each side"),
+            Self::SourceEndpoint(span) => {
+                write!(f, "link endpoint is in a source layer: {span:?}")
+            }
+            Self::UnresolvedLink { link, endpoint } => {
+                write!(f, "link {link:?} has a missing endpoint: {endpoint:?}")
+            }
         }
     }
 }
@@ -1618,6 +1653,33 @@ impl core::error::Error for Error {}
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_touch_check_agrees_with_a_linear_scan() {
+        let candidates = [0..1, 1..1, 2..2, 3..5, 4..6, 6..6, 7..8];
+        for mask in 0..(1 << candidates.len()) {
+            let selection = Selection::from_ranges(
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, range)| range.clone())
+                    .collect(),
+            );
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let expected = selection.ranges().iter().any(|hit| {
+                        if start == end {
+                            hit.start <= start && start <= hit.end
+                        } else {
+                            hit.start < hit.end && start < hit.end && hit.start < end
+                        }
+                    });
+                    assert_eq!(span_ranges_touch(&[start..end], &selection), expected);
+                }
+            }
+        }
+    }
 
     fn fixture() -> (Document, SpanRef, SpanRef, SpanRef) {
         let mut doc = Document::new("edits")

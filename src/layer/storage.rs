@@ -6,7 +6,7 @@ use crate::{Span, SpanId, SpanRef, Value};
 /// A flat column of variable-length rows. Until a row differs in width from
 /// the first one, its offset is implicit. In particular, one range per span
 /// and zero attributes per span require no offset allocation at all.
-pub(super) struct Rows<T> {
+pub(crate) struct Rows<T> {
     data: Vec<T>,
     offsets: Vec<u32>,
     width: usize,
@@ -32,11 +32,11 @@ impl<T> Rows<T> {
         }
     }
 
-    pub(super) fn get(&self, slot: usize) -> &[T] {
+    pub(crate) fn get(&self, slot: usize) -> &[T] {
         &self.data[self.bounds(slot)]
     }
 
-    pub(super) fn set(&mut self, slot: usize, items: impl ExactSizeIterator<Item = T>) {
+    pub(crate) fn set(&mut self, slot: usize, items: impl ExactSizeIterator<Item = T>) {
         self.write(slot, items.len(), items);
     }
 
@@ -102,7 +102,7 @@ impl From<IdRef<'_>> for SpanId {
 }
 
 #[derive(Default)]
-pub(super) struct Ids {
+pub(crate) struct Ids {
     integers: Vec<u64>,
     // Normally a sorted integer ID's index is its slot. Only out-of-order
     // inserts, mixed IDs, and holes can require explicit forward/reverse maps.
@@ -124,7 +124,7 @@ impl Ids {
         })
     }
 
-    pub(super) fn slot(&self, id: IdRef<'_>) -> Option<usize> {
+    pub(crate) fn slot(&self, id: IdRef<'_>) -> Option<usize> {
         match id {
             IdRef::Int(id) => self.integers.binary_search(&id).ok().map(|index| {
                 self.indirect
@@ -135,7 +135,7 @@ impl Ids {
         }
     }
 
-    pub(super) fn id(&self, slot: usize) -> IdRef<'_> {
+    pub(crate) fn id(&self, slot: usize) -> IdRef<'_> {
         if let Some(id) = self.slot_strings.get(&slot) {
             IdRef::Str(id)
         } else {
@@ -146,7 +146,7 @@ impl Ids {
         }
     }
 
-    pub(super) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn slots(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.integers.len())
             .map(|index| {
                 self.indirect
@@ -156,11 +156,11 @@ impl Ids {
             .chain(self.strings.values().copied())
     }
 
-    pub(super) fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.integers.len() + self.strings.len()
     }
 
-    pub(super) fn insert(&mut self, id: SpanId, slot: usize) {
+    pub(crate) fn insert(&mut self, id: SpanId, slot: usize) {
         match id {
             SpanId::Int(id) => {
                 let index = if self.integers.last().is_none_or(|&last| last < id) {
@@ -186,7 +186,7 @@ impl Ids {
         }
     }
 
-    pub(super) fn remove(&mut self, slot: usize, next_id: &mut Option<u64>) {
+    pub(crate) fn remove(&mut self, slot: usize, next_id: &mut Option<u64>) {
         if let Some(id) = self.slot_strings.remove(&slot) {
             self.strings.remove(&id);
         } else {
@@ -207,7 +207,7 @@ impl Ids {
         }
     }
 
-    pub(super) fn compare(&self, a: usize, b: usize) -> Ordering {
+    pub(crate) fn compare(&self, a: usize, b: usize) -> Ordering {
         self.id(a).cmp(&self.id(b))
     }
 }
