@@ -20,6 +20,71 @@ fn verbs() -> klause::SpanFilter {
 }
 
 #[test]
+fn position_lookup_distinguishes_characters_ranges_and_point_annotations() {
+    let mut doc = Document::new("positions")
+        .with_layer("spans")
+        .with_layer("tags");
+    doc.push("aébcd").unwrap();
+    let covering = doc
+        .add_span("spans", Span::from(0..6).with_id("covering"))
+        .unwrap();
+    doc.add_span("spans", Span::from(1..3).with_id("character"))
+        .unwrap();
+    doc.add_span("spans", Span::from(3..5).with_id("next"))
+        .unwrap();
+    doc.add_span("spans", Span::from(1..1).with_id("point"))
+        .unwrap();
+    doc.add_span("spans", Span::from([0..1, 5..6]).with_id("split"))
+        .unwrap();
+    doc.add_span("tags", Span::on_ref(&covering).with_id("tag"))
+        .unwrap();
+
+    // Expected IDs are independent of the lookup implementation.
+    for (range, expected) in [
+        (1..1, vec!["point"]),
+        (1..3, vec!["character", "covering", "point", "tag"]),
+        (2..2, vec![]), // Not a UTF-8 character boundary.
+        (3..5, vec!["covering", "next", "tag"]),
+        (4..6, vec!["covering", "next", "split", "tag"]),
+        (6..6, vec![]),
+    ] {
+        if range.start == 2 {
+            assert!(matches!(
+                doc.get_passage(range.clone()),
+                Err(Error::NotCharBoundary(2))
+            ));
+            assert!(matches!(
+                doc.find().within(range).get_spans(all_spans()),
+                Err(Error::NotCharBoundary(2))
+            ));
+            continue;
+        }
+        // Check first reads and repeated reads after lazy index construction.
+        for _ in 0..2 {
+            let mut from_query: Vec<_> = doc
+                .find()
+                .within(range.clone())
+                .get_spans(all_spans())
+                .unwrap()
+                .iter()
+                .map(|s| s.id().unwrap().clone())
+                .collect();
+            let mut from_passage: Vec<_> = doc
+                .get_passage(range.clone())
+                .unwrap()
+                .spans()
+                .map(|s| s.id().unwrap().clone())
+                .collect();
+            let expected: Vec<_> = expected.iter().map(|id| SpanId::from(*id)).collect();
+            from_query.sort();
+            from_passage.sort();
+            assert_eq!(from_query, expected, "query {range:?}");
+            assert_eq!(from_passage, expected, "passage {range:?}");
+        }
+    }
+}
+
+#[test]
 fn a_query_without_steps_hits_the_whole_text() {
     let doc = genesis();
 
@@ -721,4 +786,87 @@ fn position_candidates_preserve_points_absorbed_by_adjacent_ranges() {
     // That text range does not overlap 1..2, so no point should reappear.
     assert!(hits(doc.find().within(1..2).in_layer("spans")).is_empty());
     assert_eq!(hits(doc.find().within(1..1).in_layer("spans")), [1..1]);
+}
+
+#[test]
+fn highlight_captures_passage_local_hit_offsets() {
+    let mut doc = Document::new("GEN")
+        .with_layer("verses")
+        .with_layer("words");
+    let v1 = doc.push("First verse. ").unwrap();
+    let v2 = doc.push("And I will put enmity between you.").unwrap();
+    doc.add_span("verses", Span::from(v1).with_id("GEN 3:14"))
+        .unwrap();
+    doc.add_span("verses", Span::from(v2.clone()).with_id("GEN 3:15"))
+        .unwrap();
+
+    let enmity_start = v2.start + "And I will put ".len() as u32;
+    let enmity = enmity_start..enmity_start + "enmity".len() as u32;
+    let you_start = v2.start + "And I will put enmity between ".len() as u32;
+    let you = you_start..you_start + "you".len() as u32;
+    doc.add_span("words", Span::from(enmity).with_attr("pos", "noun"))
+        .unwrap();
+    doc.add_span("words", Span::from(you).with_attr("pos", "pron"))
+        .unwrap();
+
+    // Direct passage and unhighlighted query have no hits.
+    assert!(doc.get_passage(..).unwrap().hits().is_empty());
+    assert!(
+        doc.find()
+            .with_text("enmity")
+            .expand_to("verses")
+            .get_passage()
+            .unwrap()
+            .hits()
+            .is_empty()
+    );
+
+    // Highlight before expand_to gives passage-local offsets.
+    let passage = doc
+        .find()
+        .with_text_folded("ENMITY")
+        .highlight()
+        .expand_to("verses")
+        .get_passage()
+        .unwrap();
+    assert_eq!(passage.text(), "And I will put enmity between you.");
+    assert_eq!(passage.hits(), &[15..21]);
+    assert_eq!(
+        &passage.text()[passage.hits()[0].start as usize..passage.hits()[0].end as usize],
+        "enmity"
+    );
+
+    // Highlight without expand_to covers the whole passage.
+    let direct = doc.find().with_text("enmity").highlight().get_passage().unwrap();
+    assert_eq!(direct.hits(), &[0..6]);
+
+    // Multiple highlight calls union their hits, and planning does not reorder across highlight().
+    let multi = doc
+        .find()
+        .within(spans_in("words").with_attr("pos", "noun"))
+        .highlight()
+        .expand_to("verses")
+        .with_text("you")
+        .highlight()
+        .expand_to("verses")
+        .get_passage()
+        .unwrap();
+    assert_eq!(multi.hits(), &[15..21, 30..33]);
+
+    // Point hits inside a passage are preserved as zero-length local offsets.
+    let mut point_doc = Document::new("points").with_layer("verses");
+    let _prefix = point_doc.push("abc").unwrap();
+    let body = point_doc.push("defg").unwrap();
+    point_doc
+        .add_span("verses", Span::from(body.clone()))
+        .unwrap();
+    let point_passage = point_doc
+        .find()
+        .within([3..4, 5..5])
+        .highlight()
+        .expand_to("verses")
+        .get_passage()
+        .unwrap();
+    assert_eq!(point_passage.text(), "defg");
+    assert_eq!(point_passage.hits(), &[0..1, 2..2]);
 }

@@ -1,6 +1,6 @@
 [package]
 name = "klause"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.88"
 description = "Store, render, and query annotated text in memory."
@@ -53,14 +53,29 @@ name = "bible"
 [[test]]
 name = "corpus"
 
+[[test]]
+name = "links"
+
+[[test]]
+name = "corpus_links"
+
 [[example]]
 name = "corpus"
 
 [[example]]
 name = "quickstart"
 
+[[example]]
+name = "links"
+
 [[test]]
 name = "bsb_usj"
+
+[[test]]
+name = "partial"
+
+[[test]]
+name = "overlay"
 
 [[bench]]
 name = "bsb_usj"
@@ -88,4 +103,20 @@ harness = false
 
 [[bench]]
 name = "bible_workload"
+harness = false
+
+[[bench]]
+name = "partial_memory"
+harness = false
+
+[[bench]]
+name = "position_lookup"
+harness = false
+
+[[bench]]
+name = "links"
+harness = false
+
+[[bench]]
+name = "link_memory"
 harness = false

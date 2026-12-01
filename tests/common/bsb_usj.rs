@@ -228,7 +228,7 @@ impl<'a> Book<'a> {
         }
         let body = text.trim();
         if !body.is_empty() {
-            if self.doc.len() != 0 && !self.separator.is_empty() {
+            if !self.doc.is_empty() && !self.separator.is_empty() {
                 self.doc.push(self.separator)?;
             }
             self.separator = "";

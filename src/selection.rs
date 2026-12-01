@@ -327,7 +327,7 @@ impl IntoSelection for RangeFull {
     }
 
     fn into_selection(self, doc: &Document) -> Result<Selection, Error> {
-        doc.selection_from_ranges(core::iter::once(0..doc.len()).collect())
+        doc.selection_from_ranges(core::iter::once(doc.text_range()).collect())
     }
 }
 

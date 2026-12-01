@@ -10,6 +10,7 @@ use core::{fmt, ops::Range};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::layer::{IdRef, Layer};
+use crate::link::{LinkRef, LinkSet};
 use crate::passage::Passage;
 use crate::query::Query;
 use crate::selection::{IntoSelection, Selection, SpanFilter, SpanView};
@@ -19,8 +20,10 @@ use crate::source::SourceError;
 #[derive(Clone, Debug)]
 pub struct Document {
     id: String,
+    starting_offset: u32,
     text: Arc<String>,
     layers: Vec<Arc<Layer>>,
+    pub(crate) link_sets: Vec<LinkSet<SpanRef>>,
     attrs: Attributes,
 }
 
@@ -36,10 +39,47 @@ impl Document {
     pub fn new(id: impl Into<String>) -> Self {
         Self {
             id: id.into(),
+            starting_offset: 0,
             text: Arc::new(String::new()),
             layers: Vec::new(),
+            link_sets: Vec::new(),
             attrs: Attributes::default(),
         }
+    }
+
+    /// Creates an empty partial document starting at the given byte offset.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let mut doc = Document::partial("JHN 1", 1500);
+    /// let range = doc.push("In the beginning")?;
+    /// assert_eq!(range, 1500..1516);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn partial(id: impl Into<String>, starting_offset: u32) -> Self {
+        Self::new(id).with_starting_offset(starting_offset)
+    }
+
+    /// Sets the starting byte offset for this document and returns it.
+    ///
+    /// Panics if text has already been pushed to the document.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let doc = Document::new("JHN 1").with_starting_offset(1500);
+    /// assert_eq!(doc.starting_offset(), 1500);
+    /// ```
+    pub fn with_starting_offset(mut self, starting_offset: u32) -> Self {
+        assert!(
+            self.is_empty(),
+            "cannot set starting_offset after text has been pushed"
+        );
+        self.starting_offset = starting_offset;
+        self
     }
 
     /// Appends values to an attribute on this document.
@@ -110,9 +150,16 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn add_layer(&mut self, layer: impl Into<Layer>) -> Result<(), Error> {
-        let layer = layer.into();
+        let mut layer = layer.into();
         if self.layer(layer.id()).is_some() {
             return Err(Error::DuplicateLayer(layer.id().into()));
+        }
+        if layer.is_overlay() && !layer.pending_overlays.is_empty() {
+            let pending = core::mem::take(&mut layer.pending_overlays);
+            let applied = self.apply_overlay_batch(layer.id(), &layer, pending)?;
+            for (id, span) in applied {
+                layer.insert_span(id, span, None);
+            }
         }
         self.layers.push(Arc::new(layer));
         Ok(())
@@ -172,7 +219,7 @@ impl Document {
                 return Err(Error::SplitsCharacter);
             }
         }
-        let start = self.len();
+        let start = self.end_offset();
         let added = u32::try_from(text.len()).map_err(|_| Error::TooLong)?;
         let end = start.checked_add(added).ok_or(Error::TooLong)?;
         Arc::make_mut(&mut self.text).push_str(&text);
@@ -199,7 +246,7 @@ impl Document {
         let stored = self
             .layer(layer)
             .ok_or_else(|| Error::UnknownLayer(layer.into()))?;
-        if stored.is_read_only() {
+        if stored.is_read_only() || stored.is_overlay() {
             return Err(Error::ReadOnlyLayer(layer.into()));
         }
         let start = self.len();
@@ -232,6 +279,17 @@ impl Document {
         if self.layers[index].is_read_only() {
             return Err(Error::ReadOnlyLayer(layer.into()));
         }
+        if self.layers[index].is_overlay() {
+            let target_layer = Arc::clone(&self.layers[index]);
+            let mut applied = self.apply_overlay_batch(layer, &target_layer, vec![span])?;
+            let (id, span) = applied.pop().unwrap();
+            let reference = SpanRef::new(layer, id.clone());
+            Arc::make_mut(&mut self.layers[index]).insert_span(id, span, None);
+            return Ok(reference);
+        }
+        if span.replacement.is_some() {
+            return Err(Error::NotOverlayLayer(layer.into()));
+        }
         let parents = self.validate_target(span.target())?;
         let stored = &self.layers[index];
         let id = span
@@ -251,6 +309,27 @@ impl Document {
             }
         }
         Ok(reference)
+    }
+
+    /// Replaces a text range using an overlay layer and recalculates all span offsets in-memory.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::{Document, Layer};
+    /// # let mut doc = Document::new("doc").with_layer(Layer::overlay("edits"));
+    /// # doc.push("I love my dog so much!")?;
+    /// doc.replace_text("edits", 10..13, "kitten")?;
+    /// assert_eq!(doc.text(), "I love my kitten so much!");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn replace_text(
+        &mut self,
+        layer: &str,
+        range: Range<u32>,
+        replacement: impl Into<String>,
+    ) -> Result<SpanRef, Error> {
+        self.add_span(layer, Span::from(range).with_replacement(replacement))
     }
 
     /// Replaces the span identified by the reference.
@@ -403,7 +482,7 @@ impl Document {
                 found: selection.ranges().len(),
             });
         }
-        self.passage(selection.ranges()[0].clone(), None)
+        self.passage(selection.ranges()[0].clone(), None, None)
     }
 
     /// Returns one passage per resolved range, in document order.
@@ -424,7 +503,7 @@ impl Document {
             .ranges()
             .iter()
             .cloned()
-            .map(|range| self.passage(range, None))
+            .map(|range| self.passage(range, None, None))
             .collect()
     }
 
@@ -454,6 +533,38 @@ impl Document {
     /// ```
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    /// Returns the starting byte offset of the document text.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let doc = Document::partial("JHN 1", 1500);
+    /// assert_eq!(doc.starting_offset(), 1500);
+    /// ```
+    pub fn starting_offset(&self) -> u32 {
+        self.starting_offset
+    }
+
+    /// Returns the exclusive end byte offset of the document text.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Document;
+    /// let mut doc = Document::partial("JHN 1", 1500);
+    /// doc.push("In the beginning")?;
+    /// assert_eq!(doc.end_offset(), 1516);
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    pub fn end_offset(&self) -> u32 {
+        self.starting_offset + self.len()
+    }
+
+    pub(crate) fn text_range(&self) -> Range<u32> {
+        self.starting_offset..self.end_offset()
     }
 
     /// Returns the length of the document text in bytes.
@@ -511,7 +622,15 @@ impl Document {
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn slice(&self, range: Range<u32>) -> &str {
-        &self.text[range.start as usize..range.end as usize]
+        let start = range
+            .start
+            .checked_sub(self.starting_offset)
+            .expect("slice start is before document starting_offset") as usize;
+        let end = range
+            .end
+            .checked_sub(self.starting_offset)
+            .expect("slice end is before document starting_offset") as usize;
+        &self.text[start..end]
     }
 
     /// Returns the first value for the given attribute key, if present.
@@ -643,11 +762,17 @@ impl Document {
     }
 
     fn validate_range(&self, range: &Range<u32>) -> Result<(), Error> {
-        if range.start > range.end || range.end > self.len() {
+        if range.start < self.starting_offset
+            || range.start > range.end
+            || range.end > self.end_offset()
+        {
             return Err(Error::OutOfRange(range.clone()));
         }
         for position in [range.start, range.end] {
-            if !self.text.is_char_boundary(position as usize) {
+            if !self
+                .text
+                .is_char_boundary((position - self.starting_offset) as usize)
+            {
                 return Err(Error::NotCharBoundary(position));
             }
         }
@@ -696,7 +821,7 @@ impl Document {
         let indices = self.matching_layer_indices(filter)?;
         // Source results must still be validated, even when hits are empty.
         // Keeping the full source read also preserves its error behavior.
-        if hits.ranges() == core::slice::from_ref(&(0..self.len())) {
+        if hits.ranges() == core::slice::from_ref(&self.text_range()) {
             return self.selection_for_filter(filter);
         }
         if indices.iter().any(|&index| self.layers[index].is_source()) {
@@ -764,7 +889,7 @@ impl Document {
         hits: &Selection,
     ) -> Result<usize, Error> {
         let mut count = 0;
-        let full = hits.ranges() == core::slice::from_ref(&(0..self.len()));
+        let full = hits.ranges() == core::slice::from_ref(&self.text_range());
         for index in self.matching_layer_indices(filter)? {
             let layer = &self.layers[index];
             if full && !filter.has_conditions() && !layer.is_source() {
@@ -841,7 +966,7 @@ impl Document {
         let source = layer.span_source().unwrap();
         source
             .find_spans(filter)
-            .unwrap_or_else(|| source.get_spans(0..self.len()))
+            .unwrap_or_else(|| source.get_spans(self.text_range()))
             .map_err(|error| Error::Source {
                 layer: layer.id().into(),
                 error,
@@ -979,6 +1104,7 @@ impl Document {
         &self,
         range: Range<u32>,
         included_layers: Option<&[String]>,
+        highlights: Option<&Selection>,
     ) -> Result<Passage, Error> {
         let selection = self.selection_from_ranges(vec![range.clone()])?;
         let range = selection.ranges()[0].clone();
@@ -1010,6 +1136,7 @@ impl Document {
                 for slot in layer.touching_slots(&range) {
                     if let Some(passage_span) = crate::passage::PassageSpan::new(
                         self.text.clone(),
+                        self.starting_offset,
                         range.clone(),
                         layer.id().into(),
                         layer.materialize(slot),
@@ -1043,6 +1170,7 @@ impl Document {
                 let ranges = self.selection_from_ranges(ranges)?.ranges().to_vec();
                 if let Some(passage_span) = crate::passage::PassageSpan::new(
                     self.text.clone(),
+                    self.starting_offset,
                     range.clone(),
                     layer.id().into(),
                     span,
@@ -1056,7 +1184,18 @@ impl Document {
             spans.extend(layer_passage_spans);
         }
 
-        Ok(Passage::new(self.text.clone(), range, spans, errors))
+        let hits = highlights.map_or_else(Vec::new, |selection| {
+            crate::passage::clip_local_ranges(selection.ranges(), &range)
+        });
+
+        Ok(Passage::new(
+            self.text.clone(),
+            self.starting_offset,
+            range,
+            spans,
+            hits,
+            errors,
+        ))
     }
 
     fn span_location(&self, reference: &SpanRef) -> Option<(usize, usize)> {
@@ -1086,7 +1225,7 @@ impl Document {
             .iter()
             .position(|layer| layer.id() == reference.layer())
             .ok_or_else(|| Error::UnknownLayer(reference.layer().into()))?;
-        if self.layers[layer].is_read_only() {
+        if self.layers[layer].is_read_only() || self.layers[layer].is_overlay() {
             return Err(Error::ReadOnlyLayer(reference.layer().into()));
         }
         let slot = self.layers[layer]
@@ -1259,6 +1398,181 @@ impl Document {
         (visited, order)
     }
 
+    fn dependent_order_many(&self, roots: &[Location]) -> Vec<Location> {
+        let mut visited = BTreeSet::new();
+        let mut order = Vec::new();
+        let mut stack = Vec::new();
+        let mut children = Vec::new();
+        let root_set: BTreeSet<Location> = roots.iter().copied().collect();
+        for &root in roots {
+            stack.push((root, false));
+        }
+        while let Some((location @ (layer, slot), expanded)) = stack.pop() {
+            if expanded {
+                if !root_set.contains(&location) {
+                    order.push(location);
+                }
+            } else if visited.insert(location) {
+                stack.push((location, true));
+                self.extend_dependents(layer, slot, &mut children);
+                stack.extend(children.drain(..).map(|child| (child, false)));
+            }
+        }
+        order.reverse();
+        order
+    }
+
+    fn apply_overlay_batch(
+        &mut self,
+        layer_id: &str,
+        target_layer: &Layer,
+        pending: Vec<Span>,
+    ) -> Result<Vec<(SpanId, Span)>, Error> {
+        let mut next_id = target_layer.next_id;
+        let mut seen_ids = BTreeSet::new();
+        let mut edits = Vec::with_capacity(pending.len());
+        let mut net_delta: i64 = 0;
+
+        for (index, mut span) in pending.into_iter().enumerate() {
+            let Some(raw_replacement) = span.replacement.take() else {
+                return Err(Error::MissingReplacement);
+            };
+            let Target::Text(ref ranges) = span.target else {
+                return Err(Error::InvalidOverlayTarget);
+            };
+            if ranges.len() != 1 {
+                return Err(Error::InvalidOverlayTarget);
+            }
+            let range = ranges[0].clone();
+            self.validate_range(&range)?;
+
+            let id = match span.id.clone() {
+                Some(id) => {
+                    if let SpanId::Int(value) = id
+                        && let Some(current) = next_id
+                        && value >= current
+                    {
+                        next_id = value.checked_add(1);
+                    }
+                    id
+                }
+                None => {
+                    let assigned = next_id.expect("integer span IDs exhausted");
+                    next_id = assigned.checked_add(1);
+                    SpanId::Int(assigned)
+                }
+            };
+            let reference = SpanRef::new(layer_id, id.clone());
+            if target_layer.slot((&id).into()).is_some() || !seen_ids.insert(id.clone()) {
+                return Err(Error::DuplicateId(reference));
+            }
+
+            let replacement: String = raw_replacement.nfc().collect();
+            let old_len = (range.end - range.start) as i64;
+            let new_len = i64::try_from(replacement.len()).map_err(|_| Error::TooLong)?;
+            net_delta += new_len - old_len;
+            span.replacement = Some(replacement.clone());
+
+            edits.push(OverlayEdit {
+                orig_start: range.start,
+                orig_end: range.end,
+                replacement,
+                span,
+                id,
+                order: index,
+                new_range: 0..0,
+            });
+        }
+
+        let new_end = i64::from(self.end_offset()) + net_delta;
+        if new_end < i64::from(self.starting_offset) || new_end > i64::from(u32::MAX) {
+            return Err(Error::TooLong);
+        }
+        let new_text_len = (new_end - i64::from(self.starting_offset)) as usize;
+
+        edits.sort_by_key(|edit| (edit.orig_start, edit.orig_end, edit.order));
+        for pair in edits.windows(2) {
+            if pair[0].orig_end > pair[1].orig_start {
+                return Err(Error::OverlappingOverlay);
+            }
+        }
+
+        let mut new_text = String::with_capacity(new_text_len);
+        let mut cursor = self.starting_offset;
+        let mut cum_delta: i64 = 0;
+        for edit in &mut edits {
+            let prefix_start = (cursor - self.starting_offset) as usize;
+            let prefix_end = (edit.orig_start - self.starting_offset) as usize;
+            new_text.push_str(&self.text[prefix_start..prefix_end]);
+            let new_start = (i64::from(edit.orig_start) + cum_delta) as u32;
+            new_text.push_str(&edit.replacement);
+            let new_len = edit.replacement.len() as u32;
+            let old_len = edit.orig_end - edit.orig_start;
+            let new_end = new_start + new_len;
+            edit.new_range = new_start..new_end;
+            edit.span.target = Target::Text(vec![edit.new_range.clone()]);
+            cum_delta += i64::from(new_len) - i64::from(old_len);
+            cursor = edit.orig_end;
+        }
+        new_text.push_str(&self.text[(cursor - self.starting_offset) as usize..]);
+        self.text = Arc::new(new_text);
+
+        let mut modified_roots = Vec::new();
+        for layer_idx in 0..self.layers.len() {
+            let updates: Vec<(usize, Vec<Range<u32>>)> = {
+                let layer = &self.layers[layer_idx];
+                layer
+                    .slots()
+                    .filter(|&slot| layer.is_text_target(slot))
+                    .filter_map(|slot| {
+                        let old_ranges = layer.ranges(slot);
+                        let new_ranges = map_text_ranges(old_ranges, &edits);
+                        (new_ranges != old_ranges).then_some((slot, new_ranges))
+                    })
+                    .collect()
+            };
+            if updates.is_empty() {
+                continue;
+            }
+            let was_frozen = self.layers[layer_idx].is_frozen();
+            let layer = Arc::make_mut(&mut self.layers[layer_idx]);
+            for (slot, new_ranges) in updates {
+                layer.refresh_text_ranges(slot, &new_ranges);
+                modified_roots.push((layer_idx, slot));
+            }
+            if was_frozen {
+                layer.freeze();
+            }
+        }
+
+        if !modified_roots.is_empty() {
+            let dependents = self.dependent_order_many(&modified_roots);
+            let mut refrozen_layers = BTreeSet::new();
+            for location @ (dep_layer, dep_slot) in dependents {
+                let parents = self.targets_at(location);
+                let ranges = match resolve_target_ranges(parents, |loc| self.ranges_at(loc)) {
+                    Ok(resolved) => resolved,
+                    Err(Error::EmptyEndpoint) => Some(RangeSnapshot::Empty),
+                    Err(error) => return Err(error),
+                };
+                let slice = ranges.as_ref().map_or(&[][..], RangeSnapshot::as_slice);
+                if self.layers[dep_layer].is_frozen() {
+                    refrozen_layers.insert(dep_layer);
+                }
+                Arc::make_mut(&mut self.layers[dep_layer]).refresh_ranges(dep_slot, slice);
+            }
+            for dep_layer in refrozen_layers {
+                Arc::make_mut(&mut self.layers[dep_layer]).freeze();
+            }
+        }
+
+        edits.sort_by_key(|edit| edit.order);
+        Ok(edits
+            .into_iter()
+            .map(|edit| (edit.id, edit.span))
+            .collect())
+    }
+
     fn attach_target(&mut self, parent: Location, (layer, slot): Location) {
         Arc::make_mut(&mut self.layers[layer])
             .dependents
@@ -1364,20 +1678,19 @@ impl RangeSnapshot {
     }
 }
 pub(crate) fn span_ranges_touch(ranges: &[Range<u32>], selection: &Selection) -> bool {
+    let hits = selection.ranges();
     ranges.iter().any(|span| {
-        selection.ranges().iter().any(|hit| {
-            if span.start == span.end {
-                if hit.start == hit.end {
-                    span.start == hit.start
-                } else {
-                    hit.start <= span.start && span.start <= hit.end
-                }
-            } else if hit.start == hit.end {
-                false
-            } else {
-                span.start < hit.end && hit.start < span.end
-            }
-        })
+        // Normalized hits are disjoint and sorted by both start and end.
+        if span.start == span.end {
+            let i = hits.partition_point(|hit| hit.end < span.start);
+            hits.get(i).is_some_and(|hit| hit.start <= span.start)
+        } else {
+            let i = hits.partition_point(|hit| hit.end <= span.start);
+            hits[i..]
+                .iter()
+                .take_while(|hit| hit.start < span.end)
+                .any(|hit| hit.start < hit.end)
+        }
     })
 }
 
@@ -1421,6 +1734,7 @@ pub struct Span {
     pub(crate) id: Option<SpanId>,
     pub(crate) target: Target,
     pub(crate) attrs: Attributes,
+    pub(crate) replacement: Option<String>,
 }
 
 impl Span {
@@ -1437,6 +1751,7 @@ impl Span {
             id: None,
             target: Target::Span(SpanRef::new(layer, id)),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 
@@ -1468,6 +1783,7 @@ impl Span {
             id: None,
             target: Target::Between(first, last),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
     /// Sets the ID of this span.
@@ -1522,6 +1838,25 @@ impl Span {
     pub fn remove_attr(mut self, key: &str) -> Self {
         self.attrs.remove(key);
         self
+    }
+
+    /// Sets replacement text for an overlay edit span.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Span;
+    /// let edit = Span::from(10..13).with_replacement("kitten");
+    /// assert_eq!(edit.replacement(), Some("kitten"));
+    /// ```
+    pub fn with_replacement(mut self, text: impl Into<String>) -> Self {
+        self.replacement = Some(text.into());
+        self
+    }
+
+    /// Returns the replacement text for this overlay span, if set.
+    pub fn replacement(&self) -> Option<&str> {
+        self.replacement.as_deref()
     }
 
     /// Returns the span's ID, if it has one.
@@ -1597,30 +1932,36 @@ impl From<Range<u32>> for Span {
             id: None,
             target: Target::Text(vec![range]),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 }
 
+pub(crate) fn merge_ranges(mut ranges: Vec<Range<u32>>) -> Vec<Range<u32>> {
+    ranges.sort_by_key(|range| (range.start, range.end));
+    let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(last) = merged.last_mut()
+            && last.start <= last.end
+            && range.start <= range.end
+            && range.start <= last.end
+        {
+            last.end = last.end.max(range.end);
+            continue;
+        }
+        merged.push(range);
+    }
+    merged
+}
+
 /// Creates a span targeting a vector of document byte ranges.
 impl From<Vec<Range<u32>>> for Span {
-    fn from(mut ranges: Vec<Range<u32>>) -> Self {
-        ranges.sort_by_key(|range| (range.start, range.end));
-        let mut merged: Vec<Range<u32>> = Vec::with_capacity(ranges.len());
-        for range in ranges {
-            if let Some(last) = merged.last_mut()
-                && last.start <= last.end
-                && range.start <= range.end
-                && range.start <= last.end
-            {
-                last.end = last.end.max(range.end);
-                continue;
-            }
-            merged.push(range);
-        }
+    fn from(ranges: Vec<Range<u32>>) -> Self {
         Self {
             id: None,
-            target: Target::Text(merged),
+            target: Target::Text(merge_ranges(ranges)),
             attrs: Attributes::default(),
+            replacement: None,
         }
     }
 }
@@ -1670,7 +2011,7 @@ impl From<&str> for SpanId {
 }
 
 /// A reference to a span by layer and span ID. It does not hold the annotation or its text.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SpanRef {
     layer: String,
     id: SpanId,
@@ -1867,6 +2208,10 @@ impl Attributes {
             .into_iter()
             .flat_map(|(_, values)| values)
     }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// An error from editing a document, resolving a selection, or running a query.
@@ -1895,6 +2240,27 @@ pub enum Error {
         layer: String,
         error: SourceError,
     },
+    UnknownLinkSet(String),
+    DuplicateLinkSet(String),
+    UnknownLink(LinkRef),
+    DuplicateLinkId(LinkRef),
+    /// A link with no `from` or no `to` endpoints.
+    EmptyLink,
+    /// A link endpoint in a source layer; links connect stored spans only.
+    SourceEndpoint(SpanRef),
+    /// Query traversal reached a link whose endpoint no longer exists.
+    UnresolvedLink {
+        link: LinkRef,
+        endpoint: SpanRef,
+    },
+    /// A replacement span was added to a non-overlay layer.
+    NotOverlayLayer(String),
+    /// An overlay span is missing replacement text.
+    MissingReplacement,
+    /// An overlay span must target a single text range.
+    InvalidOverlayTarget,
+    /// Two overlay edits in the same layer overlap.
+    OverlappingOverlay,
 }
 
 impl fmt::Display for Error {
@@ -1923,16 +2289,145 @@ impl fmt::Display for Error {
             Self::Source { layer, error } => {
                 write!(f, "source layer {layer} failed: {error}")
             }
+            Self::UnknownLinkSet(set) => write!(f, "unknown link set: {set}"),
+            Self::DuplicateLinkSet(set) => write!(f, "duplicate link set: {set}"),
+            Self::UnknownLink(link) => write!(f, "unknown link: {link:?}"),
+            Self::DuplicateLinkId(link) => write!(f, "duplicate link ID: {link:?}"),
+            Self::EmptyLink => f.write_str("link needs at least one endpoint on each side"),
+            Self::SourceEndpoint(span) => {
+                write!(f, "link endpoint is in a source layer: {span:?}")
+            }
+            Self::UnresolvedLink { link, endpoint } => {
+                write!(f, "link {link:?} has a missing endpoint: {endpoint:?}")
+            }
+            Self::NotOverlayLayer(layer) => {
+                write!(f, "layer is not an overlay layer: {layer}")
+            }
+            Self::MissingReplacement => {
+                f.write_str("overlay span must specify replacement text")
+            }
+            Self::InvalidOverlayTarget => {
+                f.write_str("overlay span must target a single text range")
+            }
+            Self::OverlappingOverlay => f.write_str("overlay edits must not overlap"),
         }
     }
 }
 
 impl core::error::Error for Error {}
 
+struct OverlayEdit {
+    orig_start: u32,
+    orig_end: u32,
+    replacement: String,
+    span: Span,
+    id: SpanId,
+    order: usize,
+    new_range: Range<u32>,
+}
+
+impl OverlayEdit {
+    fn delta(&self) -> i64 {
+        i64::from(self.replacement.len() as u32) - i64::from(self.orig_end - self.orig_start)
+    }
+}
+
+fn map_text_ranges(ranges: &[Range<u32>], edits: &[OverlayEdit]) -> Vec<Range<u32>> {
+    let mut mapped = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        if let Some(new_range) = map_single_range(range, edits) {
+            mapped.push(new_range);
+        }
+    }
+    merge_ranges(mapped)
+}
+
+fn map_single_range(range: &Range<u32>, edits: &[OverlayEdit]) -> Option<Range<u32>> {
+    if range.start == range.end {
+        let pos = map_point(range.start, edits);
+        return Some(pos..pos);
+    }
+    let start = map_start(range.start, edits);
+    let end = map_end(range.end, edits);
+    (start < end).then_some(start..end)
+}
+
+fn map_start(start: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= start {
+            delta += edit.delta();
+        } else if edit.orig_start < start {
+            return edit.new_range.end;
+        } else {
+            break;
+        }
+    }
+    (i64::from(start) + delta) as u32
+}
+
+fn map_end(end: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= end {
+            if edit.orig_start == edit.orig_end && edit.orig_end == end {
+                break;
+            }
+            delta += edit.delta();
+        } else if edit.orig_start < end {
+            return edit.new_range.start;
+        } else {
+            break;
+        }
+    }
+    (i64::from(end) + delta) as u32
+}
+
+fn map_point(point: u32, edits: &[OverlayEdit]) -> u32 {
+    let mut delta: i64 = 0;
+    for edit in edits {
+        if edit.orig_end <= point {
+            delta += edit.delta();
+        } else if edit.orig_start < point {
+            return edit.new_range.start;
+        } else {
+            break;
+        }
+    }
+    (i64::from(point) + delta) as u32
+}
+
 #[cfg(test)]
 #[allow(clippy::single_range_in_vec_init)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexed_touch_check_agrees_with_a_linear_scan() {
+        let candidates = [0..1, 1..1, 2..2, 3..5, 4..6, 6..6, 7..8];
+        for mask in 0..(1 << candidates.len()) {
+            let selection = Selection::from_ranges(
+                candidates
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| mask & (1 << i) != 0)
+                    .map(|(_, range)| range.clone())
+                    .collect(),
+            );
+            for start in 0..=8 {
+                for end in start..=8 {
+                    let expected = selection.ranges().iter().any(|hit| {
+                        if start == end {
+                            hit.start <= start && start <= hit.end
+                        } else {
+                            hit.start < hit.end && start < hit.end && hit.start < end
+                        }
+                    });
+                    assert_eq!(span_ranges_touch(&[start..end], &selection), expected);
+                }
+            }
+        }
+    }
 
     fn fixture() -> (Document, SpanRef, SpanRef, SpanRef) {
         let mut doc = Document::new("edits")

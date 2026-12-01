@@ -12,8 +12,8 @@ use crate::source::SpanSource;
 
 mod storage;
 
-pub(crate) use storage::IdRef;
-use storage::{AttributeColumns, Ids, Rows, SpanCache, Targets};
+use storage::{AttributeColumns, SpanCache, Targets};
+pub(crate) use storage::{IdRef, Ids, Rows};
 /// A named collection of spans, optionally populated by a read-only span source.
 #[derive(Clone)]
 pub struct Layer {
@@ -47,6 +47,9 @@ pub struct Layer {
     #[cfg(not(feature = "std"))]
     editable_positions: BTreeSet<(u32, u32, u32)>,
     source: Option<Arc<dyn SpanSource>>,
+    overlay: bool,
+    replacements: BTreeMap<usize, String>,
+    pub(crate) pending_overlays: Vec<Span>,
     frozen: bool,
     attrs: Attributes,
 }
@@ -155,6 +158,7 @@ impl fmt::Debug for Layer {
             .field("name", &self.name)
             .field("span_count", &self.span_count())
             .field("source", &self.is_source())
+            .field("overlay", &self.is_overlay())
             .field("frozen", &self.is_frozen())
             .field("attrs", &self.attrs)
             .finish()
@@ -191,9 +195,26 @@ impl Layer {
             #[cfg(not(feature = "std"))]
             editable_positions: BTreeSet::new(),
             source: None,
+            overlay: false,
+            replacements: BTreeMap::new(),
+            pending_overlays: Vec::new(),
             frozen: false,
             attrs: Attributes::default(),
         }
+    }
+
+    /// Creates an overlay layer whose spans replace document text ranges.
+    ///
+    /// # Example
+    ///
+    /// ```no_run
+    /// # use klause::Layer;
+    /// let edits = Layer::overlay("edits").with_replacement(10..13, "kitten");
+    /// ```
+    pub fn overlay(id: impl Into<String>) -> Self {
+        let mut layer = Self::new(id);
+        layer.overlay = true;
+        layer
     }
 
     /// Creates a layer whose spans are supplied by a `SpanSource`.
@@ -218,6 +239,26 @@ impl Layer {
         let mut layer = Self::new(id);
         layer.source = Some(Arc::new(source));
         layer
+    }
+
+    /// Adds a text-replacement edit to an overlay layer before it is added to a document.
+    ///
+    /// Panics if this layer is not an overlay layer.
+    pub fn with_replacement(self, range: Range<u32>, replacement: impl Into<String>) -> Self {
+        self.with_span(Span::from(range).with_replacement(replacement))
+    }
+
+    /// Adds a span to an overlay layer before it is added to a document.
+    ///
+    /// Panics if this layer is not an overlay layer or if the span has no replacement text.
+    pub fn with_span(mut self, span: Span) -> Self {
+        assert!(self.overlay, "only overlay layers accept pre-built spans");
+        assert!(
+            span.replacement().is_some(),
+            "overlay spans must specify replacement text"
+        );
+        self.pending_overlays.push(span);
+        self
     }
 
     /// Sets the human-readable name of this layer.
@@ -306,6 +347,11 @@ impl Layer {
     /// ```
     pub fn is_source(&self) -> bool {
         self.source.is_some()
+    }
+
+    /// Returns whether this layer is an overlay layer that modifies document text.
+    pub fn is_overlay(&self) -> bool {
+        self.overlay
     }
 
     /// Returns whether the document has frozen this stored layer.
@@ -398,6 +444,10 @@ impl Layer {
         }
     }
 
+    pub(crate) fn is_text_target(&self, slot: usize) -> bool {
+        self.targets.between(slot).is_none() && self.target_refs(slot)[0].is_none()
+    }
+
     pub(crate) fn materialize(&self, slot: usize) -> Span {
         let target = if let Some((first, last)) = self.targets.between(slot) {
             Target::Between(first.clone(), last.clone())
@@ -410,6 +460,7 @@ impl Layer {
             id: Some(self.id_at(slot).into()),
             target,
             attrs: Attributes::from_pairs(self.attributes.attrs(slot)),
+            replacement: self.replacements.get(&slot).cloned(),
         }
     }
 
@@ -486,6 +537,11 @@ impl Layer {
             self.remove_attribute_codes(slot);
         }
         self.attributes.set(slot, span.attrs.into_groups());
+        if let Some(replacement) = span.replacement {
+            self.replacements.insert(slot, replacement);
+        } else if replacing {
+            self.replacements.remove(&slot);
+        }
         #[cfg(not(feature = "std"))]
         insert_attribute_codes(&mut self.attribute_index, self.attributes.codes(slot), slot);
         #[cfg(feature = "std")]
@@ -493,6 +549,11 @@ impl Layer {
     }
 
     pub(crate) fn refresh_ranges(&mut self, slot: usize, ranges: &[Range<u32>]) {
+        self.write_ranges(slot, ranges.iter().cloned(), true);
+    }
+
+    pub(crate) fn refresh_text_ranges(&mut self, slot: usize, ranges: &[Range<u32>]) {
+        self.borrowed_spans.remove(slot);
         self.write_ranges(slot, ranges.iter().cloned(), true);
     }
 
@@ -525,6 +586,7 @@ impl Layer {
         self.ids.remove(slot, &mut self.next_id);
         self.targets.remove(slot);
         self.borrowed_spans.remove(slot);
+        self.replacements.remove(&slot);
         #[cfg(not(feature = "std"))]
         {
             self.remove_attribute_codes(slot);

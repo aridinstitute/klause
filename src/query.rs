@@ -49,6 +49,8 @@ enum Step<'a> {
     FollowedBy(SpanFilter, Distance),
     PrecededBy(SpanFilter, Distance),
     ExpandTo(SpanFilter),
+    FollowLinks(String, bool),
+    Highlight,
 }
 
 /// A document query that starts with the whole text and applies steps to narrow or widen the match ranges.
@@ -64,6 +66,7 @@ pub struct Query<'a> {
     doc: &'a Document,
     steps: Vec<Step<'a>>,
     layers: Option<Vec<String>>,
+    hits: Option<Selection>,
 }
 
 impl<'a> Query<'a> {
@@ -72,6 +75,7 @@ impl<'a> Query<'a> {
             doc,
             steps: Vec::new(),
             layers: None,
+            hits: None,
         }
     }
 
@@ -125,6 +129,31 @@ impl<'a> Query<'a> {
         self.push(Step::ExpandTo(filter.into()))
     }
 
+    /// Replaces the hits with the ranges of every `to` endpoint of links in
+    /// `set` that have a `from` endpoint touching a hit. Like `expand_to`,
+    /// this is a planning boundary.
+    pub fn follow_links(self, set: impl Into<String>) -> Self {
+        self.push(Step::FollowLinks(set.into(), false))
+    }
+
+    /// Like [`Query::follow_links`], from `to` endpoints back to `from` endpoints.
+    pub fn follow_links_back(self, set: impl Into<String>) -> Self {
+        self.push(Step::FollowLinks(set.into(), true))
+    }
+
+    /// Snapshots the current hit ranges so returned passages expose them via [`Passage::hits`].
+    ///
+    /// Calling this before [`Query::expand_to`] or [`Query::follow_links`] preserves the
+    /// matched sub-ranges within each expanded passage. Multiple calls union their hits.
+    pub fn highlight(self) -> Self {
+        self.push(Step::Highlight)
+    }
+
+    pub(crate) fn with_hits(mut self, hits: Selection) -> Self {
+        self.hits = Some(hits);
+        self
+    }
+
     /// Limits the annotation layers included in passages without changing which text matches.
     pub fn with_layers<I, S>(mut self, layers: I) -> Self
     where
@@ -135,12 +164,21 @@ impl<'a> Query<'a> {
         self
     }
 
-    fn execute(doc: &Document, mut steps: Vec<Step<'a>>) -> Result<Selection, Error> {
+    fn execute(
+        doc: &Document,
+        mut steps: Vec<Step<'a>>,
+        initial: Option<Selection>,
+    ) -> Result<(Selection, Option<Selection>), Error> {
         let mut start = 0;
         for end in 0..=steps.len() {
-            if end == steps.len() || matches!(steps[end], Step::ExpandTo(_)) {
+            if end == steps.len()
+                || matches!(
+                    steps[end],
+                    Step::ExpandTo(_) | Step::FollowLinks(..) | Step::Highlight
+                )
+            {
                 // Stable sorting preserves the order of text transformations.
-                // Expansions are never moved across their surrounding steps.
+                // Expansions and highlight snapshots are never moved across their surrounding steps.
                 let block = &mut steps[start..end];
                 block.sort_by_key(|step| match step {
                     Step::Within(_) | Step::Outside(_) => (0, 0),
@@ -157,7 +195,7 @@ impl<'a> Query<'a> {
                             doc.estimate_filter_cost(filter).saturating_add(intervening),
                         )
                     }
-                    Step::ExpandTo(_) => unreachable!(),
+                    Step::ExpandTo(_) | Step::FollowLinks(..) | Step::Highlight => unreachable!(),
                 });
                 let restrictions = block
                     .iter()
@@ -188,7 +226,8 @@ impl<'a> Query<'a> {
                 start = end + 1;
             }
         }
-        let mut hits = Selection::from_ranges(alloc::vec![0..doc.len()]);
+        let mut hits = initial.unwrap_or_else(|| Selection::from_ranges(alloc::vec![doc.text_range()]));
+        let mut highlights: Option<Selection> = None;
         for step in steps {
             hits = match step {
                 Step::Within(selection) => selection.resolve(doc, Some(&hits))?,
@@ -206,6 +245,7 @@ impl<'a> Query<'a> {
                 Step::PrecededBy(filter, distance) => {
                     matching_neighbours(doc, hits, &filter, &distance, false)?
                 }
+                Step::FollowLinks(set, back) => doc.follow_links(&hits, &set, back)?,
                 Step::ExpandTo(filter) => {
                     let mut ranges = Vec::new();
                     doc.visit_matching_ranges(&filter, |matched| {
@@ -215,25 +255,32 @@ impl<'a> Query<'a> {
                     })?;
                     Selection::from_ranges(ranges)
                 }
+                Step::Highlight => {
+                    highlights = Some(match highlights {
+                        Some(existing) => existing.union(&hits),
+                        None => hits.clone(),
+                    });
+                    hits
+                }
             };
         }
-        Ok(hits)
+        Ok((hits, highlights))
     }
 
     /// Runs the query and returns its matching text ranges as a selection.
     pub fn get_selection(self) -> Result<Selection, Error> {
-        Self::execute(self.doc, self.steps)
+        Ok(Self::execute(self.doc, self.steps, self.hits)?.0)
     }
 
     /// Runs the query and returns one passage per matching range.
     pub fn get_passages(self) -> Result<Vec<Passage>, Error> {
         let doc = self.doc;
         let layers = self.layers;
-        let hits = Self::execute(doc, self.steps)?;
+        let (hits, highlights) = Self::execute(doc, self.steps, self.hits)?;
         hits.ranges()
             .iter()
             .cloned()
-            .map(|range| doc.passage(range, layers.as_deref()))
+            .map(|range| doc.passage(range, layers.as_deref(), highlights.as_ref()))
             .collect()
     }
 
@@ -241,13 +288,17 @@ impl<'a> Query<'a> {
     pub fn get_passage(self) -> Result<Passage, Error> {
         let doc = self.doc;
         let layers = self.layers;
-        let hits = Self::execute(doc, self.steps)?;
+        let (hits, highlights) = Self::execute(doc, self.steps, self.hits)?;
         if hits.ranges().len() != 1 {
             return Err(Error::NotOne {
                 found: hits.ranges().len(),
             });
         }
-        doc.passage(hits.ranges()[0].clone(), layers.as_deref())
+        doc.passage(
+            hits.ranges()[0].clone(),
+            layers.as_deref(),
+            highlights.as_ref(),
+        )
     }
 
     /// Returns spans that match the filter and touch at least one hit.
@@ -261,7 +312,7 @@ impl<'a> Query<'a> {
 
     pub(crate) fn matched_spans(self, filter: &SpanFilter) -> Result<Vec<MatchedSpan>, Error> {
         let doc = self.doc;
-        let hits = Self::execute(doc, self.steps)?;
+        let (hits, _) = Self::execute(doc, self.steps, self.hits)?;
         let mut spans = doc.matching_spans_touching(filter, &hits)?;
         spans.sort_by_key(|span| {
             (
@@ -274,7 +325,10 @@ impl<'a> Query<'a> {
 
     /// Returns the number of matching text ranges.
     pub fn count(self) -> Result<usize, Error> {
-        Ok(Self::execute(self.doc, self.steps)?.ranges().len())
+        Ok(Self::execute(self.doc, self.steps, self.hits)?
+            .0
+            .ranges()
+            .len())
     }
 
     /// Counts spans that match the filter and touch at least one hit.
@@ -284,7 +338,7 @@ impl<'a> Query<'a> {
 
     pub(crate) fn count_spans_matching(self, filter: &SpanFilter) -> Result<usize, Error> {
         let doc = self.doc;
-        let hits = Self::execute(doc, self.steps)?;
+        let (hits, _) = Self::execute(doc, self.steps, self.hits)?;
         doc.count_matching_spans_touching(filter, &hits)
     }
 
@@ -303,7 +357,7 @@ impl<'a> Query<'a> {
         counts: &mut ValueCounts,
     ) -> Result<(), Error> {
         let doc = self.doc;
-        let hits = Self::execute(doc, self.steps)?;
+        let (hits, _) = Self::execute(doc, self.steps, self.hits)?;
         doc.visit_layer_spans_touching(layer, &hits, |span| {
             for (index, value) in span.values(key).enumerate() {
                 if index != 0 && span.values(key).take(index).any(|seen| seen == value) {
