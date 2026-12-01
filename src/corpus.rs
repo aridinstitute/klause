@@ -330,6 +330,14 @@ impl<'a> CorpusQuery<'a> {
         self
     }
 
+    /// Snapshots the current hit ranges so returned passages expose them via [`Passage::hits`].
+    ///
+    /// Calling this before [`CorpusQuery::expand_to`] preserves the matched sub-ranges within
+    /// each expanded passage. Multiple calls within a stage union their hits.
+    pub fn highlight(self) -> Self {
+        self.step(Query::highlight)
+    }
+
     /// Limits the layers loaded for passages without changing which text matches.
     pub fn with_layers(self, layers: impl IntoIterator<Item = impl Into<String>>) -> Self {
         let layers: Vec<String> = layers.into_iter().map(Into::into).collect();

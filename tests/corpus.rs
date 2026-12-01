@@ -258,3 +258,36 @@ fn source_counts_use_each_documents_source_and_report_document_errors() {
             if document == "B" && layer == "highlights",
     ));
 }
+
+#[test]
+fn corpus_query_highlight_preserves_passage_local_hits() {
+    let mut doc_a = Document::new("A").with_layer("verses");
+    let a_v1 = doc_a.push("Intro. ").unwrap();
+    let a_v2 = doc_a.push("Put enmity here.").unwrap();
+    doc_a.add_span("verses", Span::from(a_v1)).unwrap();
+    doc_a.add_span("verses", Span::from(a_v2)).unwrap();
+
+    let mut doc_b = Document::new("B").with_layer("verses");
+    let b_v1 = doc_b.push("Enmity and enmity.").unwrap();
+    doc_b.add_span("verses", Span::from(b_v1)).unwrap();
+
+    let mut corpus = Corpus::new();
+    corpus.add_document(doc_a).unwrap();
+    corpus.add_document(doc_b).unwrap();
+
+    let passages = corpus
+        .find()
+        .with_text_folded("enmity")
+        .highlight()
+        .expand_to("verses")
+        .get_passages()
+        .unwrap();
+
+    assert_eq!(passages.len(), 2);
+    assert_eq!(passages[0].0, "A");
+    assert_eq!(passages[0].1.text(), "Put enmity here.");
+    assert_eq!(passages[0].1.hits(), &[4..10]);
+    assert_eq!(passages[1].0, "B");
+    assert_eq!(passages[1].1.text(), "Enmity and enmity.");
+    assert_eq!(passages[1].1.hits(), &[0..6, 11..17]);
+}

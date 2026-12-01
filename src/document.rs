@@ -443,7 +443,7 @@ impl Document {
                 found: selection.ranges().len(),
             });
         }
-        self.passage(selection.ranges()[0].clone(), None)
+        self.passage(selection.ranges()[0].clone(), None, None)
     }
 
     /// Returns one passage per resolved range, in document order.
@@ -464,7 +464,7 @@ impl Document {
             .ranges()
             .iter()
             .cloned()
-            .map(|range| self.passage(range, None))
+            .map(|range| self.passage(range, None, None))
             .collect()
     }
 
@@ -1065,6 +1065,7 @@ impl Document {
         &self,
         range: Range<u32>,
         included_layers: Option<&[String]>,
+        highlights: Option<&Selection>,
     ) -> Result<Passage, Error> {
         let selection = self.selection_from_ranges(vec![range.clone()])?;
         let range = selection.ranges()[0].clone();
@@ -1144,11 +1145,16 @@ impl Document {
             spans.extend(layer_passage_spans);
         }
 
+        let hits = highlights.map_or_else(Vec::new, |selection| {
+            crate::passage::clip_local_ranges(selection.ranges(), &range)
+        });
+
         Ok(Passage::new(
             self.text.clone(),
             self.starting_offset,
             range,
             spans,
+            hits,
             errors,
         ))
     }

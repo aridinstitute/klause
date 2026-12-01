@@ -11,6 +11,7 @@ pub struct Passage {
     starting_offset: u32,
     range: Range<u32>,
     spans: Vec<PassageSpan>,
+    hits: Vec<Range<u32>>,
     errors: Vec<(String, Arc<SourceError>)>,
 }
 
@@ -20,6 +21,7 @@ impl Passage {
         starting_offset: u32,
         range: Range<u32>,
         spans: Vec<PassageSpan>,
+        hits: Vec<Range<u32>>,
         errors: Vec<(String, Arc<SourceError>)>,
     ) -> Self {
         Self {
@@ -27,6 +29,7 @@ impl Passage {
             starting_offset,
             range,
             spans,
+            hits,
             errors,
         }
     }
@@ -107,6 +110,14 @@ impl Passage {
         self.spans.iter().filter(move |span| span.layer() == layer)
     }
 
+    /// Returns the highlighted hit byte ranges clipped to this passage and relative to its start.
+    ///
+    /// Empty unless the query captured highlights with [`crate::Query::highlight`]
+    /// or [`crate::CorpusQuery::highlight`].
+    pub fn hits(&self) -> &[Range<u32>] {
+        &self.hits
+    }
+
     /// Returns the error from loading the given source layer, if it failed.
     ///
     /// # Example
@@ -142,6 +153,28 @@ pub struct PassageSpan {
     ends_inside: bool,
 }
 
+pub(crate) fn clip_local_ranges(
+    ranges: &[Range<u32>],
+    passage_range: &Range<u32>,
+) -> Vec<Range<u32>> {
+    let mut local = Vec::new();
+    for range in ranges {
+        if range.start == range.end {
+            if passage_range.start <= range.start && range.start <= passage_range.end {
+                let position = range.start - passage_range.start;
+                local.push(position..position);
+            }
+        } else {
+            let start = range.start.max(passage_range.start);
+            let end = range.end.min(passage_range.end);
+            if start < end {
+                local.push(start - passage_range.start..end - passage_range.start);
+            }
+        }
+    }
+    local
+}
+
 impl PassageSpan {
     pub(crate) fn new(
         text: Arc<String>,
@@ -151,21 +184,7 @@ impl PassageSpan {
         span: Span,
         ranges: &[Range<u32>],
     ) -> Option<Self> {
-        let mut local = Vec::new();
-        for range in ranges {
-            if range.start == range.end {
-                if passage_range.start <= range.start && range.start <= passage_range.end {
-                    let position = range.start - passage_range.start;
-                    local.push(position..position);
-                }
-            } else {
-                let start = range.start.max(passage_range.start);
-                let end = range.end.min(passage_range.end);
-                if start < end {
-                    local.push(start - passage_range.start..end - passage_range.start);
-                }
-            }
-        }
+        let local = clip_local_ranges(ranges, &passage_range);
         if local.is_empty() {
             return None;
         }
