@@ -14,12 +14,11 @@ use alloc::{
     vec,
     vec::Vec,
 };
-use core::{
-    cell::{OnceCell, RefCell},
-    cmp::Ordering,
-    fmt,
-    ops::Range,
-};
+use core::{cmp::Ordering, fmt, ops::Range};
+#[cfg(not(feature = "std"))]
+use spin::Once as CacheCell;
+#[cfg(feature = "std")]
+use std::sync::OnceLock as CacheCell;
 
 use crate::corpus::{Corpus, CorpusError};
 use crate::document::{Attributes, Document, Error, IntoValues, SpanId, SpanRef, Value};
@@ -88,7 +87,7 @@ impl PartialOrd for Key {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct InternTable {
     names: Vec<Arc<str>>,
     codes: BTreeMap<Arc<str>, u32>,
@@ -117,7 +116,7 @@ impl InternTable {
 
 /// Intern tables for the document, layer, and string span IDs of a link set.
 #[doc(hidden)]
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Tables {
     docs: InternTable,
     layers: InternTable,
@@ -408,14 +407,14 @@ impl LinkRef {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct Row {
     attrs: Option<Box<Attributes>>,
 }
 
 /// Sorted endpoint keys with the link slot and side (0 = `from`, 1 = `to`) of
 /// each. Built lazily and invalidated by any edit.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct EndpointIndex {
     keys: Vec<Key>,
     refs: Vec<u32>,
@@ -481,16 +480,27 @@ impl EndpointIndex {
 
 // Borrowed public reads need stable addresses. The same lazily allocated
 // radix tree the layer span cache uses, generic over the cached value.
-struct Cache<T>(OnceCell<CacheNode<T>>);
+struct Cache<T>(CacheCell<CacheNode<T>>);
 
 enum CacheNode<T> {
-    Branch(Box<[OnceCell<CacheNode<T>>; 16]>),
-    Leaf(Box<[OnceCell<T>; 16]>),
+    Branch(Box<[CacheCell<CacheNode<T>>; 16]>),
+    Leaf(Box<[CacheCell<T>; 16]>),
+}
+
+fn get_or_init<T>(cell: &CacheCell<T>, build: impl FnOnce() -> T) -> &T {
+    #[cfg(feature = "std")]
+    {
+        cell.get_or_init(build)
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        cell.call_once(build)
+    }
 }
 
 impl<T> Default for Cache<T> {
     fn default() -> Self {
-        Self(OnceCell::new())
+        Self(CacheCell::new())
     }
 }
 
@@ -498,36 +508,36 @@ impl<T> Cache<T> {
     fn get_or_init(&self, slot: usize, build: impl FnOnce() -> T) -> &T {
         let mut node = &self.0;
         for shift in (1..8).rev() {
-            let CacheNode::Branch(children) = node.get_or_init(|| {
-                CacheNode::Branch(Box::new(core::array::from_fn(|_| OnceCell::new())))
+            let CacheNode::Branch(children) = get_or_init(node, || {
+                CacheNode::Branch(Box::new(core::array::from_fn(|_| CacheCell::new())))
             }) else {
                 unreachable!()
             };
             node = &children[(slot >> (shift * 4)) & 15];
         }
-        let CacheNode::Leaf(values) = node
-            .get_or_init(|| CacheNode::Leaf(Box::new(core::array::from_fn(|_| OnceCell::new()))))
-        else {
+        let CacheNode::Leaf(values) = get_or_init(node, || {
+            CacheNode::Leaf(Box::new(core::array::from_fn(|_| CacheCell::new())))
+        }) else {
             unreachable!()
         };
-        values[slot & 15].get_or_init(build)
+        get_or_init(&values[slot & 15], build)
     }
 
     fn remove(&mut self, slot: usize) {
-        fn remove<T>(node: &mut OnceCell<CacheNode<T>>, slot: usize, shift: usize) {
+        fn remove<T>(node: &mut CacheCell<CacheNode<T>>, slot: usize, shift: usize) {
             let empty = match node.get_mut() {
                 Some(CacheNode::Branch(children)) => {
                     remove(&mut children[(slot >> shift) & 15], slot, shift - 4);
                     children.iter().all(|child| child.get().is_none())
                 }
                 Some(CacheNode::Leaf(values)) => {
-                    values[slot & 15].take();
+                    values[slot & 15] = CacheCell::new();
                     values.iter().all(|value| value.get().is_none())
                 }
                 None => false,
             };
             if empty {
-                node.take();
+                *node = CacheCell::new();
             }
         }
         remove(&mut self.0, slot, 28);
@@ -547,8 +557,27 @@ pub struct LinkSet<E: Endpoint> {
     // Number of links touching each document/layer group, per side.
     side_groups: [BTreeMap<(u32, u32), usize>; 2],
     tables: Tables,
-    index: RefCell<Option<EndpointIndex>>,
+    index: CacheCell<EndpointIndex>,
     borrowed: Cache<Link<E>>,
+}
+
+impl<E: Endpoint> Clone for LinkSet<E> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id.clone(),
+            ids: self.ids.clone(),
+            next_id: self.next_id,
+            rows: self.rows.clone(),
+            from: self.from.clone(),
+            to: self.to.clone(),
+            slot_count: self.slot_count,
+            free: self.free.clone(),
+            side_groups: self.side_groups.clone(),
+            tables: self.tables.clone(),
+            index: CacheCell::new(),
+            borrowed: Cache::default(),
+        }
+    }
 }
 
 impl<E: Endpoint> fmt::Debug for LinkSet<E> {
@@ -574,7 +603,7 @@ impl<E: Endpoint> LinkSet<E> {
             free: Vec::new(),
             side_groups: [BTreeMap::new(), BTreeMap::new()],
             tables: Tables::default(),
-            index: RefCell::new(None),
+            index: CacheCell::new(),
             borrowed: Cache::default(),
         }
     }
@@ -661,13 +690,8 @@ impl<E: Endpoint> LinkSet<E> {
         }
     }
 
-    fn index(&self) -> core::cell::Ref<'_, EndpointIndex> {
-        self.index
-            .borrow_mut()
-            .get_or_insert_with(|| EndpointIndex::build(self));
-        core::cell::Ref::map(self.index.borrow(), |index| {
-            index.as_ref().expect("index was just built")
-        })
+    fn index(&self) -> &EndpointIndex {
+        get_or_init(&self.index, || EndpointIndex::build(self))
     }
 
     fn bump(&mut self, keys: &[Key], side: usize, add: bool) {
@@ -733,7 +757,7 @@ impl<E: Endpoint> LinkSet<E> {
             self.slot_count += 1;
         }
         self.ids.insert(id.clone(), slot);
-        *self.index.get_mut() = None;
+        self.index = CacheCell::new();
         Ok(id)
     }
 
@@ -763,7 +787,7 @@ impl<E: Endpoint> LinkSet<E> {
         } else {
             Some(Box::new(link.attrs))
         };
-        *self.index.get_mut() = None;
+        self.index = CacheCell::new();
     }
 
     pub(crate) fn remove(&mut self, slot: usize) {
@@ -775,7 +799,7 @@ impl<E: Endpoint> LinkSet<E> {
         self.ids.remove(slot, &mut self.next_id);
         self.rows[slot].attrs = None;
         self.free.push(slot as u32);
-        *self.index.get_mut() = None;
+        self.index = CacheCell::new();
     }
 
     /// Every endpoint that `absent` reports as missing, in link order.
